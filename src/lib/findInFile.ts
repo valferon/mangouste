@@ -1,6 +1,7 @@
 /**
  * Text lookups for the editor: where a repo search result sits in the buffer,
- * and every match of the Ctrl+F box.
+ * every match of the Ctrl+F box, and where a match sits in the field once the
+ * engine has laid the buffer out.
  *
  * Offsets out of here are UTF-16 indices into the buffer, which is what a
  * textarea's selection speaks. Columns in are 1-based characters, which is what
@@ -172,4 +173,66 @@ export function nearestFrom(spans: Span[], caret: number): number {
   if (spans.length === 0) return -1;
   const after = spans.findIndex((span) => span.start >= caret);
   return after === -1 ? 0 : after;
+}
+
+/* ---------- where a match sits in the field ---------- */
+
+/** A place in the buffer, by line. */
+export interface LinePosition {
+  /** 0-based. */
+  line: number;
+  /** Offset of that line's first character. */
+  lineStart: number;
+  /** Lines in the whole buffer, counting the empty one a trailing newline opens. */
+  lineCount: number;
+}
+
+/** The line `offset` is on. A line break belongs to the line it ends. */
+export function linePosition(text: string, offset: number): LinePosition {
+  const starts = lineStarts(text);
+  const line = lineOf(starts, offset);
+  return { line, lineStart: starts[line], lineCount: starts.length };
+}
+
+/**
+ * The distance from one line's top to the next, as the field laid it out.
+ *
+ * Not the field's computed `line-height`. That is what the stylesheet asked
+ * for, and an engine rounds what it lays out: WebKit snaps every line box to
+ * whole device pixels, so at a webview zoom of 1.1 the editor's 18px line is 19
+ * device pixels, 17.27px. A scroll target multiplied out from 18 is then 0.73px
+ * low per line, which on line 1000 is forty lines past the match. So the pitch
+ * is measured, from the height the lines came to.
+ *
+ * `padding` is the field's top and bottom padding together, which
+ * `scrollHeight` counts. A field its text does not fill reports its own height
+ * there rather than the text's, so it gets `declared`: it cannot scroll, and so
+ * has nowhere to land wrong.
+ */
+export function linePitch(
+  field: { scrollHeight: number; clientHeight: number },
+  padding: number,
+  lineCount: number,
+  declared: number,
+): number {
+  if (lineCount <= 0 || field.scrollHeight <= field.clientHeight) return declared;
+  return (field.scrollHeight - padding) / lineCount;
+}
+
+/**
+ * Where one axis of a scroller should sit for `[start, end)` to show.
+ *
+ * Left where it is when the span already shows, unless `always`: stepping
+ * through matches that are all on screen must not lurch. Otherwise `start`
+ * goes a third of the way in, so what leads up to it is in view too.
+ */
+export function revealOffset(
+  start: number,
+  end: number,
+  scroll: number,
+  size: number,
+  always = false,
+): number {
+  if (!always && start >= scroll && end <= scroll + size) return scroll;
+  return Math.max(0, start - size / 3);
 }

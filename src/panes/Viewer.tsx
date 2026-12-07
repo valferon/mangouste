@@ -29,8 +29,11 @@ import { clearEditorFacts, factsFor, publishEditorFacts } from "../lib/editorFac
 import {
   asFieldText,
   findAll,
+  linePitch,
+  linePosition,
   locateMatch,
   nearestFrom,
+  revealOffset,
   type FindResult,
   type MatchTarget,
   type Span,
@@ -992,32 +995,28 @@ export const FileView = memo(function FileView({
     (span: Span, always: boolean) => {
       const field = textareaRef.current;
       if (!field) return;
-      const text = field.value;
-      const lineStart = text.lastIndexOf("\n", span.start - 1) + 1;
-      let index = 0;
-      for (let i = 0; i < lineStart; i += 1) if (text[i] === "\n") index += 1;
+      const { line, lineStart, lineCount } = linePosition(field.value, span.start);
 
       const style = getComputedStyle(field);
       // `line-height: 1.5` on a 12px font computes to a px value; `normal` would
       // not, and a NaN scrollTop silently leaves the view where it was.
       const lineHeight = Number.parseFloat(style.lineHeight) || 18;
       const padTop = Number.parseFloat(style.paddingTop) || 0;
+      const padBottom = Number.parseFloat(style.paddingBottom) || 0;
       const padLeft = Number.parseFloat(style.paddingLeft) || 0;
-      const lineTop = padTop + index * lineHeight;
-      let top = field.scrollTop;
-      if (always || lineTop < top || lineTop + lineHeight > top + field.clientHeight) {
-        top = Math.max(0, lineTop - field.clientHeight / 3);
-      }
+      // That computed height is only what was asked for. Under a webview zoom
+      // WebKit lays each line out a fraction shorter, and a target multiplied
+      // out from the asked-for height walks away from the match line by line.
+      const pitch = linePitch(field, padTop + padBottom, lineCount, lineHeight);
+      const lineTop = padTop + line * pitch;
+      const top = revealOffset(lineTop, lineTop + pitch, field.scrollTop, field.clientHeight, always);
 
       // Monospace, so a column is a fixed width. Tabs make this approximate,
       // which only costs a scroll that lands a little short.
       const charWidth = measureCharWidth(style) || 7;
       const x = padLeft + (span.start - lineStart) * charWidth;
       const xEnd = padLeft + (span.end - lineStart) * charWidth;
-      let left = field.scrollLeft;
-      if (x < left || xEnd > left + field.clientWidth) {
-        left = Math.max(0, x - field.clientWidth / 3);
-      }
+      const left = revealOffset(x, xEnd, field.scrollLeft, field.clientWidth);
 
       field.scrollTop = top;
       field.scrollLeft = left;

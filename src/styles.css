@@ -149,10 +149,15 @@ body {
 
 /* Chrome is not selectable, but content panes explicitly opt back in so
    select-to-PRIMARY works where it matters. */
+/* `user-select` is written twice wherever it appears in this file. WebKit, the
+   webview on Linux and macOS, only parses the prefixed spelling and drops the
+   bare one as unknown, so on its own the bare one did nothing there; Chromium,
+   on Windows, reads the bare one. */
 .app,
 .pane-header,
 .tab-strips,
 .statusbar {
+  -webkit-user-select: none;
   user-select: none;
 }
 
@@ -160,6 +165,7 @@ body {
 .chat-message,
 .diff-view,
 .file-view {
+  -webkit-user-select: text;
   user-select: text;
   cursor: auto;
 }
@@ -924,6 +930,7 @@ body {
   color: var(--fg);
   font-size: 12px;
   cursor: pointer;
+  -webkit-user-select: none;
   user-select: none;
 }
 
@@ -1478,6 +1485,7 @@ body {
 /* A group header is itself the collapse toggle, so it takes the pointer. */
 .pane-header.scm-group {
   cursor: pointer;
+  -webkit-user-select: none;
   user-select: none;
 }
 
@@ -3816,6 +3824,20 @@ select {
   min-height: 0;
 }
 
+/* The editor's columns (blame, line numbers, the coloured copy with the find
+   marks over it, the textarea) are separate scrollers showing the same lines,
+   and a row is level across them only while all of them have these metrics.
+   Declared once, here: three copies of them were three chances to retune one
+   and leave the others behind. */
+.editor-blame,
+.editor-gutter,
+.editor-highlight,
+.editor-input {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
 /* Its own scroller, driven from the textarea's scrollTop: a gutter with a
    scrollbar of its own drifts out of step with the text it numbers. */
 .editor-gutter {
@@ -3824,12 +3846,10 @@ select {
   overflow: hidden;
   text-align: right;
   white-space: pre;
+  -webkit-user-select: none;
   user-select: none;
   background: var(--bg-elevated);
   color: var(--fg-dim);
-  font-family: var(--font-mono);
-  font-size: 12px;
-  line-height: 1.5;
 }
 
 /* Who last touched each line. Left of the line numbers, and a third scroller
@@ -3842,12 +3862,10 @@ select {
   padding: 10px 8px 10px 10px;
   overflow: hidden;
   white-space: nowrap;
+  -webkit-user-select: none;
   user-select: none;
   background: var(--bg-elevated);
   color: var(--fg-dim);
-  font-family: var(--font-mono);
-  font-size: 12px;
-  line-height: 1.5;
   border-right: 1px solid var(--border);
 }
 
@@ -3862,10 +3880,18 @@ select {
    than wrapping it, which would put this column out of step with the code. */
 .blame-line {
   display: flex;
-  gap: 6px;
-  height: 1.5em;
   overflow: hidden;
   cursor: pointer;
+}
+
+/* What makes a row a line box, and so exactly as tall as the line of code it
+   sits beside. A height worked out from the font is not that: under a webview
+   zoom WebKit snaps every line box to whole device pixels and leaves a plain
+   box alone, so at 1.1 a `1.5em` row was 0.73px taller than its line and the
+   names were forty rows out by line 1000. Most rows are empty, hence the
+   zero-width character: a row needs something in it to have a line at all. */
+.blame-line::before {
+  content: "\200b";
 }
 
 .blame-line:hover {
@@ -3881,6 +3907,9 @@ select {
 /* Pinned right, so the ages line up down the column and the names truncate. */
 .blame-age {
   margin-left: auto;
+  /* Keeps a long name off the age. Not a `gap` on the row: the row's first
+     item is now the empty one above, and a gap would open after that too. */
+  padding-left: 6px;
   flex: 0 0 auto;
   font-variant-numeric: tabular-nums;
 }
@@ -3919,9 +3948,6 @@ select {
   inset: 0;
   margin: 0;
   padding: 10px 14px;
-  font-family: var(--font-mono);
-  font-size: 12px;
-  line-height: 1.5;
   tab-size: 2;
   white-space: pre;
 }
@@ -3933,6 +3959,19 @@ select {
   color: var(--fg);
 }
 
+/* A scroller cannot be driven past its own end, and the textarea's end is
+   further on than these columns' whenever a long line gives it a horizontal
+   scrollbar: the bar (`::-webkit-scrollbar`, 10px) comes off the height the
+   textarea scrolls within and off none of theirs. They stopped that much short
+   at the bottom of such a file, leaving the last screen of text 10px under the
+   caret and the selection that belong to it. So each carries the bar's height
+   under its last line, on top of the 10px of padding the textarea has there. */
+.editor-blame,
+.editor-gutter,
+.editor-highlight {
+  padding-bottom: 20px;
+}
+
 .editor-input {
   border: none;
   outline: none;
@@ -3940,14 +3979,14 @@ select {
   overflow: auto;
   background: transparent;
   /* The characters come from the layer below; only the caret is drawn here.
-     `-webkit-text-fill-color` is what actually hides glyphs in Chromium, which
-     is the only engine this app's webview runs on Linux and Windows. */
+     `-webkit-text-fill-color` takes over from `color` for the glyphs in both
+     engines the webview runs on, WebKit on Linux and macOS and Chromium on
+     Windows, so it is set as well. */
   color: transparent;
   -webkit-text-fill-color: transparent;
   caret-color: var(--fg);
 }
 
-/* Opaque selection would hide the coloured text underneath, so it tints. */
 /* Over the coloured copy, under the textarea: transparent text, so only the
    marks show, and the colours under them read through. */
 .editor-find {
@@ -3989,6 +4028,7 @@ mark.find-hit[data-current="true"] {
   color: var(--red);
 }
 
+/* Opaque selection would hide the coloured text underneath, so it tints. */
 .editor-input::selection {
   background: color-mix(in srgb, var(--accent) 45%, transparent);
 }
@@ -4047,6 +4087,7 @@ mark.find-hit[data-current="true"] {
 .binary-hex-offset {
   flex: 0 0 auto;
   color: var(--fg-dim);
+  -webkit-user-select: none;
   user-select: none;
   font-variant-numeric: tabular-nums;
 }
@@ -4416,6 +4457,8 @@ mark.find-hit[data-current="true"] {
 
 /* ---------- scrollbars ---------- */
 
+/* The editor's columns leave room for exactly this height under their last
+   line (`.editor-highlight` and the rule after it); change the two together. */
 ::-webkit-scrollbar {
   width: 10px;
   height: 10px;
@@ -4827,6 +4870,7 @@ mark.find-hit[data-current="true"] {
   flex: 0 0 auto;
   text-align: right;
   color: var(--fg-dim);
+  -webkit-user-select: none;
   user-select: none;
 }
 
@@ -5207,6 +5251,17 @@ mark.find-hit[data-current="true"] {
   border-radius: 5px;
   overflow: hidden;
   background: var(--bg-elevated);
+  /* Only the code is text to select; the head and the padding round the code
+     are the block's own chrome. WebKit fills a scroller from its last selected
+     line down to its bottom edge whenever the selection carries on past it,
+     and `pre` is a scroller: a triple click on a one-line block lit the line
+     and then the padding under it, as a second band the width of the block.
+     It paints no such fill in a box that is not selectable, so the block opts
+     out here and `code` opts back in below. The prefixed spelling is the one
+     WebKit reads; it does not parse the bare property. A selection dragged
+     across a block also stops copying the language label and "copy" with it. */
+  -webkit-user-select: none;
+  user-select: none;
 }
 
 .code-head {
@@ -5245,11 +5300,21 @@ mark.find-hit[data-current="true"] {
   background: var(--bg);
 }
 
+/* On the `pre` as well as the `code`. A line box is as tall as the tallest
+   thing in it, and the `pre` puts its own font into every line as the strut:
+   left to inherit, that was the engine's 13px `monospace` at the prose's 1.6,
+   which made each line 20px however the code inside it was sized. */
+.code-block pre,
 .code-block code {
   font-family: var(--font-mono);
   font-size: 12px;
   line-height: 1.5;
+}
+
+.code-block code {
   white-space: pre;
+  -webkit-user-select: text;
+  user-select: text;
 }
 
 /* highlight.js scopes, mapped onto the --syn-* roles. Scopes with a sub-name
@@ -6100,6 +6165,7 @@ mark.find-hit[data-current="true"] {
   line-height: 1.4;
   color: var(--fg-dim);
   opacity: 0.75;
+  -webkit-user-select: none;
   user-select: none;
 }
 
@@ -6922,6 +6988,7 @@ mark.find-hit[data-current="true"] {
   border: 1px solid var(--border);
   border-radius: 5px;
   box-shadow: 0 8px 28px var(--shadow);
+  -webkit-user-select: none;
   user-select: none;
 }
 
