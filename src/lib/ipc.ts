@@ -15,6 +15,7 @@ import type {
 import type { ProbeProcess } from "./processTree";
 import type {
   Accounts,
+  AskAnswer,
   Blame,
   BranchList,
   ChatStatus,
@@ -157,19 +158,21 @@ export const sessionChangePatch = (
  * Search inside every transcript, not just the metadata a scan holds.
  *
  * Sweeps ~300 MB across the corpus, so it belongs on an explicit user action
- * rather than on a keystroke. `anyTerm` ORs the terms instead of ANDing them,
- * which is what the Haiku-expanded term list needs.
+ * rather than on a keystroke. `anyTerm` ORs the terms instead of ANDing them.
  */
 export const searchSessions = (query: string, anyTerm = false, limit?: number) =>
   invoke<SessionHit[]>("search_sessions", { query, anyTerm, limit });
 
 /**
- * Ask Haiku for words that would plausibly appear in the session being looked
- * for. The literal search then runs again over them — the model proposes terms
- * and never decides what matches.
+ * Ask which sessions answer a question, read as a whole rather than as words.
+ *
+ * Retrieval is local (BM25 over a cached digest of every transcript); Haiku
+ * then ranks the few dozen best candidates against the question and says why
+ * each fits. See `src-tauri/src/ask.rs`. Seconds, and a model call, so it sits
+ * behind Enter and never behind a keystroke.
  */
-export const expandSearchTerms = (query: string) =>
-  invoke<string[]>("expand_search_terms", { query });
+export const askSessions = (question: string) =>
+  invoke<AskAnswer>("ask_sessions", { question });
 
 export const onSessionsChanged = (handler: () => void): Promise<UnlistenFn> =>
   listen("sessions://changed", handler);

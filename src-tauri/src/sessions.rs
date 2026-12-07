@@ -1094,7 +1094,7 @@ fn status_inputs(tail: &[serde_json::Value]) -> StatusInputs {
 /// Parse an RFC3339 timestamp to epoch millis without pulling in a date crate.
 ///
 /// Transcript timestamps are always UTC `YYYY-MM-DDTHH:MM:SS(.sss)Z`.
-fn parse_timestamp_ms(text: &str) -> Option<u64> {
+pub(crate) fn parse_timestamp_ms(text: &str) -> Option<u64> {
     let bytes = text.as_bytes();
     if bytes.len() < 19 || bytes[4] != b'-' || bytes[10] != b'T' {
         return None;
@@ -2130,7 +2130,7 @@ fn search_one(
 }
 
 /// Every transcript under the projects root, paired with its project dir name.
-fn all_transcripts() -> Vec<(PathBuf, String)> {
+pub(crate) fn all_transcripts() -> Vec<(PathBuf, String)> {
     let Some(root) = projects_root() else {
         return Vec::new();
     };

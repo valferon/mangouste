@@ -1,5 +1,6 @@
 mod account;
 mod alerts;
+mod ask;
 mod changes;
 mod chats;
 mod claude;
@@ -416,7 +417,7 @@ pub fn run() {
             plugins::plugin_list,
             plugins::plugin_marketplaces,
             plugins::plugin_action,
-            chats::expand_search_terms,
+            ask::ask_sessions,
             retitle::retitle_session,
             // chat transport
             claude::claude_start,

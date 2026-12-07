@@ -136,6 +136,28 @@ export interface SessionHit {
 }
 
 /**
+ * One session Haiku picked as an answer to a question. Mirrors `AskHit` in
+ * `src-tauri/src/ask.rs`; joined to scanned rows by `id`, like `SessionHit`.
+ */
+export interface AskHit {
+  id: string;
+  file: string;
+  /** Haiku's line on why this session answers the question. */
+  reason: string;
+}
+
+/** Mirrors `AskAnswer` in `src-tauri/src/ask.rs`. */
+export interface AskAnswer {
+  /** Best first. */
+  hits: AskHit[];
+  /** Sessions Haiku was shown, out of `indexed`. */
+  considered: number;
+  indexed: number;
+  /** Extra words retrieval looked for, proposed by Haiku. */
+  expanded: string[];
+}
+
+/**
  * One matching record, and where in the transcript to find it again.
  *
  * `offset` is what makes a hit navigable rather than merely informative: it is

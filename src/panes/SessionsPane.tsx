@@ -1,6 +1,6 @@
 import { Fragment, memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  expandSearchTerms,
+  askSessions,
   listSessions,
   onSessionsChanged,
   renameSession,
@@ -70,6 +70,7 @@ import { OutputFollow } from "./OutputFollow";
 import { SessionTitleInput } from "./SessionTitleInput";
 import { ThreadHeader, ThreadNote } from "./ThreadGroup";
 import type {
+  AskAnswer,
   BackgroundTask,
   ProjectGroup,
   RunningAgent,
@@ -146,28 +147,41 @@ function heatLevel(session: SessionMeta): number {
 // Three rungs, cheapest first, because they answer different questions:
 //
 //   1. Filter the scanned metadata — instant, and enough whenever you remember
-//      roughly what the session was called.
-//   2. Grep inside the transcripts — an explicit Enter, because it sweeps the
-//      whole corpus. This is the rung that finds the words you actually said.
-//   3. Ask Haiku for other words you might have used, then re-run rung 2 over
-//      them. For when you remember the problem but not the wording.
+//      roughly what the session was called. This is what typing does.
+//   2. Grep inside the transcripts — the "transcripts" button, because it
+//      sweeps the whole corpus. This is the rung that finds the words you
+//      actually said.
+//   3. Ask — Enter. The line stops being words to match and becomes a
+//      question: Haiku ranks the sessions that answer it, best first, with a
+//      line on why (`src-tauri/src/ask.rs`). For when you remember the problem,
+//      the outcome or the week, but not the wording.
 //
-// Nothing escalates silently except rung 2 when rung 1 found nothing at all:
-// the point of a filter box is that typing in it stays free.
+// Nothing escalates silently except rung 2 when rung 1 found nothing for a
+// short query: the point of a filter box is that typing in it stays free.
 
 /** What the transcript search found, and what question it answers. */
 interface DeepSearch {
   /** Trimmed query these hits belong to; stale results are ignored, not shown. */
   query: string;
-  /** `literal` — the words as typed. `haiku` — the model's guesses at them. */
-  mode: "literal" | "haiku";
-  /** Terms actually sent to Rust, so the UI can say what it looked for. */
-  terms: string[];
   hits: Map<string, SessionHit>;
+}
+
+/** What Enter asked, and Haiku's answer to it. */
+interface Asked {
+  /** Trimmed question; an answer only shows while the box still says this. */
+  query: string;
+  answer: AskAnswer;
 }
 
 /** Below this a query is too short for the corpus sweep to mean anything. */
 const AUTO_DEEP_MIN_CHARS = 3;
+
+/**
+ * Past this many words the box holds a question being written, which Enter
+ * will ask, so the literal sweep stops firing at every pause in the typing:
+ * a sentence's words, ANDed, are in no transcript anyway.
+ */
+const AUTO_DEEP_MAX_TERMS = 3;
 
 /** Settle time before an empty metadata filter escalates on its own. */
 const AUTO_DEEP_DELAY_MS = 450;
@@ -515,8 +529,9 @@ export const SessionsPane = memo(function SessionsPane({
   const [query, setQuery] = useState("");
   const [deep, setDeep] = useState<DeepSearch | null>(null);
   /** Which rung is running, so the note line can name it. */
-  const [deepBusy, setDeepBusy] = useState<"literal" | "haiku" | null>(null);
+  const [deepBusy, setDeepBusy] = useState<"literal" | "ask" | null>(null);
   const [deepError, setDeepError] = useState<string | null>(null);
+  const [asked, setAsked] = useState<Asked | null>(null);
   /** Sessions whose recap is open, and what has been read for each. */
   const [recapOpen, setRecapOpen] = useState<Set<string>>(new Set());
   const [recaps, setRecaps] = useState<Map<string, RecapState>>(new Map());
@@ -703,6 +718,22 @@ export const SessionsPane = memo(function SessionsPane({
     [deep, query],
   );
 
+  /**
+   * Haiku's answer, while the box still holds the question it answered. Typing
+   * one more character drops back to the filter; deleting it brings the answer
+   * back without asking again.
+   */
+  const activeAnswer = useMemo(
+    () => (asked && asked.query === query.trim() ? asked.answer : null),
+    [asked, query],
+  );
+
+  /** Why each answered session is in the list, keyed by session id. */
+  const askReasons = useMemo(
+    () => (activeAnswer ? new Map(activeAnswer.hits.map((hit) => [hit.id, hit.reason])) : null),
+    [activeAnswer],
+  );
+
   /** Sessions the metadata filter alone matched — rung one, and what decides
       whether rung two escalates on its own. */
   const localCount = useMemo(() => {
@@ -847,13 +878,33 @@ export const SessionsPane = memo(function SessionsPane({
     );
   }, [view, groups, searching, haystacks, terms, activeHits, flags, showArchived]);
 
+  /**
+   * The answered sessions as rows, in Haiku's order. One flat list in either
+   * view: the order is the answer, and spreading it across repo groups would
+   * throw that away. An id the scan does not know (a transcript gone since the
+   * index read it) is dropped.
+   */
+  const answered = useMemo(() => {
+    if (!activeAnswer) return null;
+    const rowOf = new Map<string, { session: SessionMeta; group: ProjectGroup }>();
+    for (const group of groups) {
+      for (const session of group.sessions) rowOf.set(session.id, { session, group });
+    }
+    return activeAnswer.hits.flatMap((hit) => {
+      const row = rowOf.get(hit.id);
+      return row ? [row] : [];
+    });
+  }, [activeAnswer, groups]);
+
   /** Rows the query actually produced, for the header count. */
   const matchedCount = useMemo(
     () =>
-      view === "recent"
-        ? feed.length
-        : visible.reduce((total, group) => total + group.sessions.length, 0),
-    [view, feed, visible],
+      answered
+        ? answered.length
+        : view === "recent"
+          ? feed.length
+          : visible.reduce((total, group) => total + group.sessions.length, 0),
+    [answered, view, feed, visible],
   );
 
   /** Every scanned session, archived included — `tally.total` excludes those,
@@ -863,56 +914,65 @@ export const SessionsPane = memo(function SessionsPane({
     [groups],
   );
 
-  /**
-   * Run a transcript sweep. `haiku` first asks the model for other words the
-   * session might have used, then sweeps those with OR semantics — the model
-   * proposes terms and never decides what matches.
-   */
-  const runDeep = useCallback(
-    async (mode: "literal" | "haiku") => {
-      const raw = query.trim();
-      if (!raw) return;
-      const sweep = ++deepSweep.current;
-      const current = () => sweep === deepSweep.current;
-      setDeepBusy(mode);
-      setDeepError(null);
-      try {
-        let sent = raw;
-        let sentTerms = [raw];
-        let anyTerm = false;
-        if (mode === "haiku") {
-          const expanded = await expandSearchTerms(raw);
-          if (expanded.length === 0) {
-            if (current()) setDeepError("Haiku suggested no usable terms");
-            return;
-          }
-          sentTerms = expanded;
-          // Quoted, because an expansion is routinely a two-word phrase and an
-          // unquoted one would be split into two independent terms.
-          sent = expanded.map((term) => `"${term}"`).join(" ");
-          anyTerm = true;
-        }
-        const hits = await searchSessions(sent, anyTerm, DEEP_SEARCH_LIMIT);
-        // The box may have moved on while the corpus was being swept; a result
-        // set for a query nobody is asking any more is dropped, not shown.
-        if (queryRef.current.trim() !== raw) return;
-        setDeep({
-          query: raw,
-          mode,
-          terms: sentTerms,
-          hits: new Map(hits.map((hit) => [hit.id, hit])),
-        });
-      } catch (error) {
-        if (current()) setDeepError(String(error));
-      } finally {
-        if (current()) setDeepBusy(null);
-      }
-    },
-    [query],
-  );
+  /** Run a transcript sweep for the words in the box, as typed. */
+  const runDeep = useCallback(async () => {
+    const raw = query.trim();
+    if (!raw) return;
+    const sweep = ++deepSweep.current;
+    const current = () => sweep === deepSweep.current;
+    setDeepBusy("literal");
+    setDeepError(null);
+    try {
+      const hits = await searchSessions(raw, false, DEEP_SEARCH_LIMIT);
+      // The box may have moved on while the corpus was being swept; a result
+      // set for a query nobody is asking any more is dropped, not shown.
+      if (queryRef.current.trim() !== raw) return;
+      setDeep({ query: raw, hits: new Map(hits.map((hit) => [hit.id, hit])) });
+    } catch (error) {
+      if (current()) setDeepError(String(error));
+    } finally {
+      if (current()) setDeepBusy(null);
+    }
+  }, [query]);
 
+  /**
+   * Ask the box's line as a question. Shares the sweep counter with `runDeep`,
+   * and unlike a sweep's hits an answer only lands while it is still the
+   * newest request: asking for the transcripts instead, mid-answer, means the
+   * ranked list is no longer what you want to see.
+   */
+  const runAsk = useCallback(async () => {
+    const raw = query.trim();
+    if (!raw) return;
+    const sweep = ++deepSweep.current;
+    const current = () => sweep === deepSweep.current;
+    setDeepBusy("ask");
+    setDeepError(null);
+    try {
+      const answer = await askSessions(raw);
+      if (!current() || queryRef.current.trim() !== raw) return;
+      setAsked({ query: raw, answer });
+    } catch (error) {
+      if (current()) setDeepError(String(error));
+    } finally {
+      if (current()) setDeepBusy(null);
+    }
+  }, [query]);
+
+  /** The transcripts button: the filter's view, with the sweep's hits in it. */
+  const showTranscripts = useCallback(() => {
+    setAsked(null);
+    if (deep?.query !== query.trim()) void runDeep();
+  }, [deep, query, runDeep]);
+
+  // A new line retires whatever was running for the old one: its result was
+  // going to be dropped anyway, and leaving its busy flag up would say "asking"
+  // over a query nobody asked, and hold back the controls and the auto-sweep
+  // for the one you did type until the old call came back.
   useEffect(() => {
     queryRef.current = query;
+    deepSweep.current += 1;
+    setDeepBusy(null);
     setDeepError(null);
   }, [query]);
 
@@ -921,15 +981,17 @@ export const SessionsPane = memo(function SessionsPane({
   // empty list while the words are sitting in a transcript is just wrong.
   useEffect(() => {
     const raw = query.trim();
-    if (raw.length < AUTO_DEEP_MIN_CHARS) return;
+    if (raw.length < AUTO_DEEP_MIN_CHARS || terms.length > AUTO_DEEP_MAX_TERMS) return;
     if (localCount > 0 || deepBusy || autoRan.current === raw) return;
-    if (deep?.query === raw) return;
+    // Already answered: the ranked list is showing, and a sweep under it would
+    // be work nobody sees.
+    if (deep?.query === raw || asked?.query === raw) return;
     const timer = window.setTimeout(() => {
       autoRan.current = raw;
-      void runDeep("literal");
+      void runDeep();
     }, AUTO_DEEP_DELAY_MS);
     return () => window.clearTimeout(timer);
-  }, [query, localCount, deep, deepBusy, runDeep]);
+  }, [query, terms, localCount, deep, asked, deepBusy, runDeep]);
 
   /**
    * Header tallies, counted over unarchived sessions only.
@@ -999,16 +1061,12 @@ export const SessionsPane = memo(function SessionsPane({
   /**
    * The words the sweep actually looked for, which is what a snippet paints.
    *
-   * Not `terms`, and not `deep.terms` either: a literal sweep is sent the raw
-   * query as one string and splits it in Rust, so `deep.terms` there is the
-   * whole query — highlighting with it would find nothing in a two-word search.
-   * `queryTerms` is the same split Rust performs, which is what makes the marks
-   * land on exactly what matched.
+   * Not `terms`: a sweep is sent the raw query as one string and splits it in
+   * Rust, and the hits it returned belong to `deep.query`, which is not always
+   * what the box says now. `queryTerms` is the same split Rust performs, which
+   * is what makes the marks land on exactly what matched.
    */
-  const hitTerms = useMemo(() => {
-    if (!deep) return terms;
-    return deep.mode === "haiku" ? deep.terms : queryTerms(deep.query);
-  }, [deep, terms]);
+  const hitTerms = useMemo(() => (deep ? queryTerms(deep.query) : terms), [deep, terms]);
 
   const loadRecap = useCallback(async (session: SessionMeta) => {
     setRecaps((current) => {
@@ -1288,9 +1346,15 @@ export const SessionsPane = memo(function SessionsPane({
   );
 
   /** One session's row and everything that hangs off it: hits, recap, fan-out. */
-  const renderSession = (session: SessionMeta, groupCwd: string, repoLabel?: string) => {
+  const renderSession = (
+    session: SessionMeta,
+    groupCwd: string,
+    repoLabel?: string,
+    askRank?: number,
+  ) => {
     const status = flags.effectiveStatus(session);
     const hit = activeHits?.get(session.id) ?? null;
+    const askReason = askReasons?.get(session.id) ?? null;
     const showRecap = recapOpen.has(session.id);
     const markedUnread = flags.isMarkedUnread(session.id);
     const archived = flags.isArchived(session.id);
@@ -1474,6 +1538,15 @@ export const SessionsPane = memo(function SessionsPane({
             </button>
           </span>
         </div>
+        {/* Why Haiku picked this row as an answer: a reason
+            rather than a quote, so it is not a click into the
+            transcript. The row above opens the session. */}
+        {askReason && (
+          <div className="match-row ask-reason" title={askReason}>
+            <span className="match-count">{askRank}</span>
+            <span className="match-text">{askReason}</span>
+          </div>
+        )}
         {/* Why this row is here, and where in the session to
             find it: one row per matching turn, each one a click
             away from the conversation around it. Listing them all
@@ -1717,12 +1790,16 @@ export const SessionsPane = memo(function SessionsPane({
               setQuery("");
             } else if (event.key === "Enter") {
               event.preventDefault();
-              void runDeep("literal");
+              // Each ask is two model calls that cannot be cancelled once
+              // started: a held key or a second press must not queue more.
+              if (event.repeat || deepBusy === "ask") return;
+              void runAsk();
             }
           }}
           title={
             'Words match titles, prompts, branches, repos and ids. Quote a "phrase" to keep it whole. ' +
-            "Enter searches inside the transcripts themselves."
+            "Enter asks instead: the whole line is read as a question, and Haiku ranks the sessions that answer it " +
+            "(it is sent excerpts of the likeliest few dozen)."
           }
         />
         {query && (
@@ -1738,40 +1815,54 @@ export const SessionsPane = memo(function SessionsPane({
       {searching && (
         <div className="pane-search-note">
           {deepBusy === "literal" && <span>searching transcripts…</span>}
-          {deepBusy === "haiku" && <span>asking Haiku for other words…</span>}
-          {!deepBusy && activeHits && (
+          {deepBusy === "ask" && <span>asking Haiku…</span>}
+          {!deepBusy && activeAnswer && answered && (
             <span
-              title={
-                deep?.mode === "haiku"
-                  ? `Haiku terms: ${deep.terms.join(", ")}`
-                  : `Transcript matches for "${deep?.query}"`
-              }
+              title={[
+                `Haiku read ${activeAnswer.considered} of ${activeAnswer.indexed} sessions, picked by their words`,
+                activeAnswer.expanded.length > 0
+                  ? `and by these: ${activeAnswer.expanded.join(", ")}`
+                  : null,
+                "Edit the line to filter again.",
+              ]
+                .filter(Boolean)
+                .join("\n")}
             >
+              {/* Counted off the rows shown, not Haiku's list: a session the
+                  scan has not caught up with is in one and not the other. */}
+              {answered.length > 0
+                ? `${answered.length} answer${answered.length === 1 ? "" : "s"} · haiku`
+                : "no session answers that"}
+            </span>
+          )}
+          {!deepBusy && !activeAnswer && activeHits && (
+            <span title={`Transcript matches for "${deep?.query}"`}>
               {activeHits.size > 0
                 ? `${activeHits.size} in transcripts`
                 : "nothing in transcripts"}
-              {deep?.mode === "haiku" && " · haiku"}
             </span>
           )}
-          {!deepBusy && !activeHits && (
+          {!deepBusy && (activeAnswer || !activeHits) && (
             <button
               className="toggle-button"
-              onClick={() => void runDeep("literal")}
-              title="Search inside every transcript on the machine (Enter)"
+              onClick={showTranscripts}
+              title={
+                activeAnswer
+                  ? "Back to the filter, with every transcript searched for these words"
+                  : "Search inside every transcript on the machine"
+              }
             >
               <DeepSearchIcon /> transcripts
             </button>
           )}
-          {/* Offered once the literal sweep has had its turn: its terms are what
-              you know you typed, and Haiku's are guesses at what you might have. */}
-          {!deepBusy && activeHits && deep?.mode === "literal" && (
+          {!deepBusy && !activeAnswer && (
             <button
               className="toggle-button"
-              onClick={() => void runDeep("haiku")}
-              data-active={activeHits.size === 0}
-              title="Ask Haiku for other words this session might have used, then search those"
+              onClick={() => void runAsk()}
+              data-active={matchedCount === 0}
+              title="Read the line as a question and have Haiku rank the sessions that answer it (Enter)"
             >
-              ask haiku
+              ask
             </button>
           )}
           {deepError && (
@@ -1783,7 +1874,19 @@ export const SessionsPane = memo(function SessionsPane({
       )}
       <div className="pane-body" ref={bodyRef}>
         {threadsApi.error && <div className="empty-note thread-error">{threadsApi.error}</div>}
-        {view === "recent" && (
+        {answered && (
+          <div className="session-feed">
+            {answered.length === 0 && (
+              <div className="empty-note">
+                No session answers that. Edit the line to filter again.
+              </div>
+            )}
+            {answered.map(({ session, group }, index) =>
+              renderSession(session, group.cwd, group.label, index + 1),
+            )}
+          </div>
+        )}
+        {!answered && view === "recent" && (
           <div className="session-feed">
             {feed.length === 0 && (
               <div className="empty-note">
@@ -1793,13 +1896,13 @@ export const SessionsPane = memo(function SessionsPane({
             {feed.map(({ session, group }) => renderSession(session, group.cwd, group.label))}
           </div>
         )}
-        {view === "projects" && threadGroups.map(renderThread)}
-        {view === "projects" && visible.length === 0 && threadGroups.length === 0 && (
+        {!answered && view === "projects" && threadGroups.map(renderThread)}
+        {!answered && view === "projects" && visible.length === 0 && threadGroups.length === 0 && (
           <div className="empty-note">
             {searching ? "No session matches that." : "No sessions found."}
           </div>
         )}
-        {view === "projects" && visible.map((group) => {
+        {!answered && view === "projects" && visible.map((group) => {
           // A collapsed group would hide its own matches, so a query opens
           // every group without touching what the user collapsed by hand.
           const isCollapsed = collapsed.has(group.dirName) && !searching;

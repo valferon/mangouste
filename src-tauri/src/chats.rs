@@ -887,26 +887,7 @@ pub fn rename_session(session_id: String, title: String) -> Result<(), String> {
     }
 }
 
-/* ---------- search term expansion ---------- */
-//
-// Last rung of the sidebar's search ladder. The first two rungs are literal:
-// filter the scanned metadata, then grep inside the transcripts. Both fail on
-// the same class of query — the one where you remember the problem but not the
-// words ("that session where auth kept 401ing"). Haiku turns that into the words
-// somebody would actually have typed, and the literal grep runs again over them.
-//
-// An expansion, never an answer: the model never sees a transcript and never
-// decides what matches. It only proposes terms, which keeps this cheap (one
-// small call, no corpus in the prompt) and keeps the result explainable — every
-// hit still comes with the line that matched it.
-
-/// Terms accepted from one expansion. Enough to cover the synonyms of a short
-/// query; past this the OR-match starts returning most of the corpus.
-const MAX_EXPANDED_TERMS: usize = 8;
-
-/// How long the expansion may take before it is abandoned and the child killed.
-/// A search box cannot wait on a rate-limited CLI.
-const EXPAND_TIMEOUT_MS: u64 = 20_000;
+/* ---------- background helpers ---------- */
 
 /// What `helper_output` returns when the child outstays its budget.
 pub(crate) const HELPER_TIMED_OUT: &str = "timed out";
@@ -936,93 +917,6 @@ pub(crate) fn helper_output(mut child: Child, timeout_ms: u64) -> Result<String,
         return Err("claude exited with an error".into());
     }
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
-}
-
-/// Ask Haiku for words likely to appear in the transcript being looked for.
-///
-/// Returns an empty vec rather than an error when the model gives nothing
-/// usable: the caller's fallback is the literal search it already ran, so "no
-/// expansion" is a normal outcome, not a failure worth surfacing.
-#[tauri::command(async)]
-pub fn expand_search_terms(query: String) -> Result<Vec<String>, String> {
-    let query = query.trim();
-    if query.is_empty() {
-        return Ok(Vec::new());
-    }
-    let dir = helper_dir();
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let ask = format!(
-        "Someone is searching their Claude Code session transcripts and cannot \
-         remember the exact wording. Their query: \"{query}\"\n\n\
-         List up to {MAX_EXPANDED_TERMS} short search terms — single words or \
-         two-word phrases — that would plausibly appear verbatim in the \
-         conversation they are looking for. Include obvious synonyms, the \
-         concrete technical nouns implied by the query, and likely error or \
-         command strings. One term per line, nothing else."
-    );
-    let mut command = Command::new(claude_binary());
-    crate::env::with_child_path(&mut command);
-    crate::account::apply(&mut command);
-    let child = command
-        .args(["-p", "--model", "haiku"])
-        .env("CLAUDE_CODE_ENTRYPOINT", ENTRYPOINT_SEARCH)
-        .arg(&ask)
-        .current_dir(&dir)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| format!("could not run claude: {e}"))?;
-
-    let text = helper_output(child, EXPAND_TIMEOUT_MS).map_err(|e| {
-        if e == HELPER_TIMED_OUT {
-            "term expansion timed out".into()
-        } else {
-            e
-        }
-    })?;
-    let mut terms: Vec<String> = Vec::new();
-    for line in text.lines() {
-        // Models reach for bullets and numbering however firmly they are told
-        // not to, and a stray `-` or `1.` in a term makes it match nothing.
-        let cleaned = line
-            .trim()
-            .trim_start_matches(['-', '*', '•', '·'])
-            .trim_start_matches(|c: char| c.is_ascii_digit())
-            .trim_start_matches(['.', ')', ':'])
-            .trim()
-            .trim_matches('"')
-            .trim()
-            .to_string();
-        if cleaned.is_empty() || cleaned.len() > 60 || cleaned.split_whitespace().count() > 3 {
-            continue;
-        }
-        if !terms.iter().any(|t| t.eq_ignore_ascii_case(&cleaned)) {
-            terms.push(cleaned);
-        }
-        if terms.len() >= MAX_EXPANDED_TERMS {
-            break;
-        }
-    }
-    Ok(terms)
-}
-
-#[cfg(test)]
-mod expand_tests {
-    use super::*;
-
-    /// Calls the real CLI, so it spends a few Haiku tokens and needs a working
-    /// login. Ignored by default:
-    /// `cargo test expands_a_vague_query -- --ignored --nocapture`.
-    #[test]
-    #[ignore]
-    fn expands_a_vague_query() {
-        let terms = expand_search_terms("the session where auth kept 401ing".into());
-        eprintln!("{terms:?}");
-        let terms = terms.expect("an expansion");
-        assert!(!terms.is_empty());
-        assert!(terms.iter().all(|t| !t.is_empty() && t.len() <= 60));
-    }
 }
 
 /* ---------- tool liveness probe ---------- */
@@ -1445,7 +1339,6 @@ fn cap_middle(text: &str, max: usize) -> String {
 /// own any more: it is a request on the chat's own process, billed with it,
 /// as the extension's is.)
 const ENTRYPOINT_CHAT: &str = "mangouste";
-const ENTRYPOINT_SEARCH: &str = "mangouste-search";
 
 /// The chat tag, overridable for dashboards that only bucket the values the CLI
 /// emits on its own and would file an unknown tag as automation regardless.

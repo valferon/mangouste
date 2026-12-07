@@ -164,8 +164,20 @@ fn clean_title(reply: &str) -> Option<String> {
     (!title.is_empty() && title.chars().count() <= MAX_TITLE_CHARS).then(|| title.to_string())
 }
 
-/// Ask Haiku for a title for this digest.
-fn ask_haiku(digest: &str) -> Result<String, String> {
+/// One bare Haiku turn: `system_prompt` as the system prompt, `message` as the
+/// user turn, the reply's text back.
+///
+/// Bare is the point. No tools, no MCP servers, no settings (so no hooks and no
+/// user instructions), no slash commands and no transcript left behind: the
+/// message is always data someone else wrote (a session's prompts, a search),
+/// and these flags are what keep Haiku answering about it rather than doing
+/// what it says. Shared by every helper that hands Haiku such data.
+pub(crate) fn bare_haiku(
+    system_prompt: &str,
+    message: &str,
+    entrypoint: &str,
+    timeout_ms: u64,
+) -> Result<String, String> {
     let dir = helper_dir();
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let mut command = Command::new(claude_binary());
@@ -182,25 +194,30 @@ fn ask_haiku(digest: &str) -> Result<String, String> {
         ])
         .args(["--setting-sources", "", "--disable-slash-commands"])
         .arg("--no-session-persistence")
-        .args(["--system-prompt", RETITLE_PROMPT])
-        .env("CLAUDE_CODE_ENTRYPOINT", ENTRYPOINT_TITLE)
+        .args(["--system-prompt", system_prompt])
+        .env("CLAUDE_CODE_ENTRYPOINT", entrypoint)
         // Haiku otherwise thinks for ~1,300 tokens over a five-word answer,
         // which is the difference between a 1 s rename and a 20 s one.
         .env("MAX_THINKING_TOKENS", "0")
-        .arg(digest)
+        .arg(message)
         .current_dir(&dir)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
         .map_err(|e| format!("could not run claude: {e}"))?;
-    let reply = helper_output(child, RETITLE_TIMEOUT_MS).map_err(|e| {
+    helper_output(child, timeout_ms).map_err(|e| {
         if e == HELPER_TIMED_OUT {
             "Haiku did not answer in time".into()
         } else {
             e
         }
-    })?;
+    })
+}
+
+/// Ask Haiku for a title for this digest.
+fn ask_haiku(digest: &str) -> Result<String, String> {
+    let reply = bare_haiku(RETITLE_PROMPT, digest, ENTRYPOINT_TITLE, RETITLE_TIMEOUT_MS)?;
     clean_title(&reply).ok_or_else(|| "Haiku gave no usable title".into())
 }
 

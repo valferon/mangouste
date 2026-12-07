@@ -290,6 +290,7 @@ Rust owns every process and filesystem interaction; the webview is pure UI.
 | `src-tauri/src/claude.rs` | One `claude` child per chat pane over stream-json |
 | `src-tauri/src/pty.rs` | PTY-backed terminals (`portable-pty`), base64 on the wire |
 | `src-tauri/src/sessions.rs` | Scans `~/.claude/projects`, head/tail sampled |
+| `src-tauri/src/ask.rs` | Enter in the Sessions filter: local retrieval, then Haiku ranks the answers |
 | `src-tauri/src/git.rs` | `git` porcelain: status, tracking, log, show, diff |
 | `src/lib/editorFacts.ts` | Caret, EOL, indent and language, in a store of their own |
 | `src-tauri/src/workspace.rs` | Repo discovery, lazy tree, quick-open search |
@@ -331,6 +332,32 @@ both samples unless the head is consulted; when a single record is larger than
 the tail sample, the tail is re-read as whole lines instead. Parsed results are
 cached by `(path, mtime, size)`, so a filesystem event re-parses one transcript
 rather than all of them.
+
+The filter box over the rail has three rungs. Typing filters the scanned
+metadata (title, last prompt, branch, repo, id), every word required. The
+transcripts button greps every transcript for those words, scoped to what was
+said rather than to tool output, and fires on its own when the filter finds
+nothing for a query of up to three words. Enter asks instead: the whole line is
+read as a question ("the deploy that kept failing on rsuk last week"), and the
+rail shows the sessions that answer it as one ranked list, each with a line on
+why. Editing the line drops back to the filter; putting it back brings the
+answer back without asking again.
+
+Asking is two stages, because a thousand transcripts are far too much to hand
+a model. Retrieval is local: each transcript is boiled down to a digest (title,
+what was typed, the opening of each reply), cached by `(mtime, size)` so only
+sessions that moved are re-read, and scored BM25 against the question's words
+plus up to eight synonyms Haiku proposes for them. The best 40, plus the 10
+newest for questions whose only handle is time, go to Haiku as short cards
+with the question, and Haiku returns up to 10 card numbers, best first, with a
+reason each. A number that is not on a card is dropped, so the model can only
+pick sessions, never name one. Both calls run bare (no tools, no MCP, no
+settings, no transcript written) with thinking off; an answer takes 5 to 10 s,
+and the first question of a run also pays for reading the corpus. Whole
+transcripts never leave the machine, but the cards do: titles and excerpts of
+what was typed and replied in up to 50 sessions, sent through the signed-in
+account the way a retitle sends a session's turns, and anything pasted into
+those prompts goes with them.
 
 Status is a port of the state machine in
 [session-control-center](https://github.com/valferon/session-control-center)
@@ -751,7 +778,7 @@ symlinks are unlinked, not followed.
 
 The choice reaches three places, through one module so they cannot disagree.
 Every `claude` this app spawns (a chat pane, the Haiku helpers that retitle
-and expand searches, the plugin CLI, and the login shell behind each terminal
+sessions and answer the Sessions search, the plugin CLI, and the login shell behind each terminal
 tab) gets that `CLAUDE_CONFIG_DIR`, or none at all for `main`. The usage
 window reads that account's credentials. The Sessions rail scans that account's
 `projects`, and a watcher is put on the new root at the switch so the rail keeps

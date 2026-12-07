@@ -2527,6 +2527,27 @@ mark.search-new {
   font-style: italic;
 }
 
+/* Haiku's reason a row answers the question asked with Enter. A reason, not a
+   quote, so neither italic nor a click into the transcript: the row above it
+   opens the session. Two lines before it clips, as a reason cut mid-clause
+   says less than a snippet does. */
+.match-row.ask-reason {
+  cursor: default;
+}
+
+.match-row.ask-reason:hover {
+  background: none;
+}
+
+.match-row.ask-reason .match-text {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  white-space: normal;
+  font-style: normal;
+  color: color-mix(in srgb, var(--fg) 82%, var(--bg));
+}
+
 /* ---------- session recap ---------- */
 
 /* What a session did, under its row. Indented with the fan-out children because
