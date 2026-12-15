@@ -2815,7 +2815,7 @@ mark.search-new {
 }
 
 .subagent-glyph .glyph-ring {
-  animation: glyph-ring 1.6s ease-in-out infinite;
+  animation: glyph-ring 1.6s steps(6, jump-none) infinite;
 }
 
 /* Status glyphs. Colour matches the `.status-dot` mapping used elsewhere, so the
@@ -2888,12 +2888,33 @@ mark.search-new {
 
 /* Mass is the point. A filled bead with a halo of its own colour puts several
    times the pigment of a 1.4px stroke on screen, which is what makes these two
-   states carry on a light theme where the hue alone cannot get louder. */
+   states carry on a light theme where the hue alone cannot get louder.
+
+   The bead and its halo are two radial-gradient layers on a strip, not a box
+   and its box-shadow, and they move by `background-position` in whole-pixel
+   steps rather than by `transform`. That is a cost decision, measured on
+   WebKitGTK 2.52 with the shared-memory renderer this app forces on Linux
+   (main.rs, `WEBKIT_DISABLE_DMABUF_RENDERER`): there is no compositor to hand
+   a transform to, so every frame of a transform animation is a style recalc, a
+   layout of the whole document and a repaint of the whole window, sixty times
+   a second. Three shuttling beads alone held the web process at 80% CPU and
+   made the whole app lag. A background change repaints only the glyph, and a
+   step-timed animation lets WebKit sleep until the next step: five shuttles
+   now cost under 3%. The same goes for anything that changes a box's
+   overflow, such as the awaiting ping's `box-shadow` (76% smooth, 13% in
+   steps). Keep it that way: no `transform`, `translate`, overflow-changing
+   property or smooth timing on anything in the rail that runs for longer
+   than a moment. */
 .glyph-bead {
   position: absolute;
-  border-radius: 50%;
-  background: currentColor;
-  box-shadow: 0 0 0 2px color-mix(in srgb, currentColor 22%, transparent);
+  background-repeat: no-repeat;
+  background-image:
+    radial-gradient(closest-side, currentColor 88%, transparent),
+    radial-gradient(
+      closest-side,
+      color-mix(in srgb, currentColor 22%, transparent) 92%,
+      transparent
+    );
 }
 
 /* Active shuttles: the bead runs end to end along a horizontal rail and back.
@@ -2908,17 +2929,68 @@ mark.search-new {
   height: 2px;
 }
 
+/* The strip is the glyph plus the halo's 2px either side. The 6px bead sits
+   2px in from the strip's edges inside its 10px halo, so at rest it covers
+   the glyph's first 6px, as the old box did. */
 .status-glyph[data-status="active"] .glyph-bead {
-  left: 0;
-  top: calc(50% - 3px);
-  width: 6px;
-  height: 6px;
-  animation: glyph-shuttle 1.05s cubic-bezier(0.45, 0.05, 0.55, 0.95) infinite alternate;
+  left: -2px;
+  right: -2px;
+  top: calc(50% - 5px);
+  height: 10px;
+  background-size:
+    6px 6px,
+    10px 10px;
+  background-position:
+    2px 2px,
+    0 0;
+  animation: glyph-shuttle 1.05s step-end infinite alternate;
 }
 
+/* Seven pixels of travel: the 13px glyph (`--rail-glyph`) less the 6px bead.
+   One keyframe per whole pixel, timed where cubic-bezier(0.45, 0.05, 0.55,
+   0.95) crosses each half pixel, so the bead still eases into both walls; a
+   smooth curve would only add sub-pixel frames, and every one is a repaint. */
 @keyframes glyph-shuttle {
-  to {
-    transform: translateX(calc(1em - 6px));
+  0% {
+    background-position:
+      2px 2px,
+      0 0;
+  }
+  17.8% {
+    background-position:
+      3px 2px,
+      1px 0;
+  }
+  31.9% {
+    background-position:
+      4px 2px,
+      2px 0;
+  }
+  41.6% {
+    background-position:
+      5px 2px,
+      3px 0;
+  }
+  50% {
+    background-position:
+      6px 2px,
+      4px 0;
+  }
+  58.4% {
+    background-position:
+      7px 2px,
+      5px 0;
+  }
+  68.1% {
+    background-position:
+      8px 2px,
+      6px 0;
+  }
+  82.2%,
+  100% {
+    background-position:
+      9px 2px,
+      7px 0;
   }
 }
 
@@ -2934,46 +3006,93 @@ mark.search-new {
   height: 2px;
 }
 
+/* The strip runs from the floor to the apex bead's halo. At rest the 7px bead
+   stands 2px off the floor inside its 11px halo, as the old box did. */
 .status-glyph[data-status="pendingReview"] .glyph-bead {
-  left: calc(50% - 3.5px);
-  bottom: 2px;
-  width: 7px;
-  height: 7px;
-  transform-origin: 50% 100%;
-  animation: glyph-bounce 0.8s infinite;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 15px;
+  background-size:
+    7px 7px,
+    11px 11px;
+  background-position:
+    center bottom 2px,
+    center bottom 0;
+  animation: glyph-bounce 0.8s step-end infinite;
 }
 
+/* Four pixels up and back (`calc(9px - 1em)` at the 13px glyph), one keyframe
+   per whole pixel, timed where the old curves crossed each half pixel: ease-out
+   off the floor, cubic-bezier(0.33, 0, 0.67, 0.4) up, cubic-bezier(0.33, 0.6,
+   0.67, 1) down, ease-in into the squash. The squash is the old
+   scale(1.15, 0.8) from the bottom edge, applied to bead and halo alike. */
 @keyframes glyph-bounce {
-  0% {
-    transform: translateY(0) scale(1.15, 0.8);
-    animation-timing-function: ease-out;
-  }
-  10% {
-    transform: translateY(0) scale(1, 1);
-    animation-timing-function: cubic-bezier(0.33, 0, 0.67, 0.4);
-  }
-  50% {
-    transform: translateY(calc(9px - 1em)) scale(1, 1);
-    animation-timing-function: cubic-bezier(0.33, 0.6, 0.67, 1);
-  }
-  90% {
-    transform: translateY(0) scale(1, 1);
-    animation-timing-function: ease-in;
-  }
+  0%,
+  96.6%,
   100% {
-    transform: translateY(0) scale(1.15, 0.8);
+    background-size:
+      8px 5.6px,
+      12.6px 8.8px;
+    background-position:
+      center bottom 2px,
+      center bottom 0.4px;
+  }
+  3.4%,
+  76.7% {
+    background-size:
+      7px 7px,
+      11px 11px;
+    background-position:
+      center bottom 2px,
+      center bottom 0;
+  }
+  23.3%,
+  66.4% {
+    background-size:
+      7px 7px,
+      11px 11px;
+    background-position:
+      center bottom 3px,
+      center bottom 1px;
+  }
+  33.6%,
+  59% {
+    background-size:
+      7px 7px,
+      11px 11px;
+    background-position:
+      center bottom 4px,
+      center bottom 2px;
+  }
+  41%,
+  52.8% {
+    background-size:
+      7px 7px,
+      11px 11px;
+    background-position:
+      center bottom 5px,
+      center bottom 3px;
+  }
+  47.2% {
+    background-size:
+      7px 7px,
+      11px 11px;
+    background-position:
+      center bottom 6px,
+      center bottom 4px;
   }
 }
 
 /* Faster and deeper than active: this one is blocked on a human. */
 .status-glyph[data-status="awaiting"] .glyph-ring {
-  animation: glyph-ring 1s ease-in-out infinite;
+  animation: glyph-ring 1s steps(6, jump-none) infinite;
 }
 
 /* ...plus an expanding radar halo: awaiting is the one state that pages you. */
 .status-glyph[data-status="awaiting"] {
   border-radius: 50%;
-  animation: glyph-ping 1.6s ease-out infinite;
+  animation: glyph-ping 1.6s steps(6, jump-none) infinite;
 }
 
 @keyframes glyph-ping {
@@ -2986,6 +3105,8 @@ mark.search-new {
   }
 }
 
+/* Always run with `steps()`: a smooth loop repaints every frame forever. See
+   the note at `.glyph-bead`. */
 @keyframes glyph-ring {
   0%,
   100% {
@@ -3060,7 +3181,7 @@ mark.search-new {
 /* active: work in flight. */
 .status-dot[data-status="active"] {
   background: var(--green);
-  animation: pulse 1.4s ease-in-out infinite;
+  animation: pulse 1.4s steps(5, jump-none) infinite;
 }
 
 /* awaiting: blocked on you. Ringed so it reads as louder than active — this is
@@ -3090,6 +3211,8 @@ mark.search-new {
   background: var(--status-idle);
 }
 
+/* Always run with `steps()`: a smooth loop repaints every frame forever. See
+   the note at `.glyph-bead`. */
 @keyframes pulse {
   50% {
     opacity: 0.25;
@@ -3114,7 +3237,9 @@ mark.search-new {
   }
 
   .status-glyph[data-status="active"] .glyph-bead {
-    transform: translateX(calc(0.5em - 3px));
+    background-position:
+      5.5px 2px,
+      3.5px 0;
   }
 
   .status-dot[data-status="active"] {
@@ -6209,7 +6334,7 @@ mark.find-hit[data-current="true"] {
 .timeline-dot[data-state="running"] {
   background: var(--amber);
   box-shadow: none;
-  animation: pulse 1.4s ease-in-out infinite;
+  animation: pulse 1.4s steps(5, jump-none) infinite;
 }
 
 .timeline-dot[data-state="waiting"] {
