@@ -696,16 +696,22 @@ mod tests {
             let _ = tx.send(Instant::now());
         })
         .unwrap();
-        let mut file = std::fs::OpenOptions::new()
-            .append(true)
-            .open(&transcript)
-            .unwrap();
+        // Opened and closed around each line, as the CLI does. FSEvents reports
+        // a write when the file is closed, so on macOS one handle held for the
+        // whole run would be a writer nobody hears from.
+        let append = || {
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&transcript)
+                .unwrap();
+            writeln!(file, "{{}}").unwrap();
+        };
         let stop = Instant::now() + SESSIONS_DEBOUNCE * 3;
         while Instant::now() < stop {
-            writeln!(file, "{{}}").unwrap();
+            append();
             std::thread::sleep(Duration::from_millis(50));
         }
-        writeln!(file, "{{}}").unwrap();
+        append();
         let last_append = Instant::now();
         std::thread::sleep(SESSIONS_DEBOUNCE * 5 / 2);
         drop(watcher);
