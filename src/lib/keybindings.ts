@@ -23,11 +23,15 @@ const BASE_CHORD = {
   newSession: "Ctrl+N",
   newWindow: "Ctrl+Shift+N",
   quickOpen: "Ctrl+P",
+  commandPalette: "Ctrl+Shift+P",
   save: "Ctrl+S",
   find: "Ctrl+F",
   // What every editor this borrows its keymap from formats with, and free of
   // Ctrl on purpose: it needs no macOS spelling of its own.
   format: "Shift+Alt+F",
+  replace: "Ctrl+H",
+  goToLine: "Ctrl+G",
+  wordWrap: "Alt+Z",
   closeTab: "Ctrl+W",
   splitSession: "Ctrl+\\",
   settings: "Ctrl+,",
@@ -82,6 +86,9 @@ const MAC_CHORD: Partial<Record<ChordName, string>> = {
   // Editors keep the terminal toggle on Ctrl on macOS too — Cmd+` is the
   // system's cycle-windows chord, and muscle memory here follows VS Code.
   toggleTerminal: "Ctrl+`",
+  // Cmd+H hides the window, and Cmd+G is every find box's "next match".
+  replace: "Cmd+Alt+F",
+  goToLine: "Ctrl+G",
   // F11 is a brightness key on Apple keyboards without holding fn.
   fullScreen: "Ctrl+Cmd+F",
   // Cmd+Shift+5 is the system's screenshot recorder, which takes the keystroke
@@ -171,7 +178,8 @@ export const SHORTCUT_GROUPS: ShortcutGroup[] = [
     title: "Workbench",
     rows: [
       { keys: CHORD.menuBar, what: "Open the menu bar, then walk it with the arrows" },
-      { keys: CHORD.quickOpen, what: "Open a repo or recent session" },
+      { keys: CHORD.quickOpen, what: "Open a repo, or a file in this one: add :42 for a line" },
+      { keys: CHORD.commandPalette, what: "Every command, by name" },
       { keys: CHORD.newSession, what: "New session in the active repo" },
       { keys: CHORD.newWindow, what: "Second window on the same sessions" },
       { keys: CHORD.closeTab, what: "Close the tab in front" },
@@ -194,6 +202,7 @@ export const SHORTCUT_GROUPS: ShortcutGroup[] = [
     rows: [
       { keys: CHORD.send, what: "Send the message" },
       { keys: CHORD.newline, what: "Newline without sending" },
+      { keys: "Shift+Tab", what: "Next permission mode: ask, accept edits, plan" },
       { keys: "/", what: "Slash commands" },
       { keys: "@", what: "Mention a file" },
       { keys: CHORD.dismiss, what: "Close the completion menu, or interrupt the turn" },
@@ -204,8 +213,17 @@ export const SHORTCUT_GROUPS: ShortcutGroup[] = [
     rows: [
       { keys: CHORD.save, what: "Save the file in front" },
       { keys: CHORD.find, what: "Find in the file; Enter and Shift+Enter step through matches" },
+      { keys: CHORD.replace, what: "Replace in the file" },
+      { keys: CHORD.goToLine, what: "Go to a line" },
       { keys: CHORD.format, what: "Reformat the file with the repo's own formatter" },
-      { keys: CHORD.indent, what: "Indent two spaces" },
+      { keys: CHORD.wordWrap, what: "Wrap long lines, or stop" },
+      { keys: "Ctrl+D", what: "Select the next copy of the selection, to edit both" },
+      { keys: "Ctrl+Shift+L", what: "Select every copy of it" },
+      { keys: "Ctrl+/", what: "Comment the lines out, or back in" },
+      { keys: "Alt+Up / Alt+Down", what: "Move the lines; with Shift, copy them" },
+      { keys: "Ctrl+Alt+Up / Ctrl+Alt+Down", what: "Add a caret above or below" },
+      { keys: "Alt+F3", what: "Next change in the file, with what it replaced" },
+      { keys: CHORD.indent, what: "Indent by the file's own step" },
       { keys: CHORD.undo, what: "Undo" },
       { keys: CHORD.redo, what: "Redo" },
     ],

@@ -72,6 +72,10 @@ export const KEYS = {
     blame: "mangouste.blame",
     /** Whether markdown and SVG files open rendered rather than as source. */
     filePreview: "mangouste.filePreview",
+    /** Whether editors wrap long lines instead of scrolling to them. */
+    wordWrap: "mangouste.wordWrap",
+    /** Ids of the commands last run from the palette. */
+    recentCommands: "mangouste.recentCommands",
     feedback: "mangouste.feedback",
     /** Thinking effort new panes spawn with. */
     effort: "mangouste.effort",
@@ -96,12 +100,20 @@ export const KEYS = {
      * the next one takes over and must not fire that minute's run again.
      */
     cronFired: "mangouste.cronFired",
+    /** What became of each timed prompt's last run. See `runLedger.ts`. */
+    promptRuns: "mangouste.promptRuns",
+    /** Whether the Prompts sidebar lists what is scheduled by kind or by repo. */
+    scheduleGrouping: "mangouste.scheduleGrouping",
+    /** Which of the Prompts sidebar's sections are folded. See `promptFolds.ts`. */
+    promptFolds: "mangouste.promptFolds",
   },
   overlay: {
     sessionsSeen: "mangouste.sessionsSeen",
     sessionsArchived: "mangouste.sessionsArchived",
     /** The opposite claim to `sessionsArchived`: rows that outrank every filter. */
     sessionsPinned: "mangouste.sessionsPinned",
+    /** When each session was last on screen. See `lastShown.ts`. */
+    sessionsShown: "mangouste.sessionsShown",
     /**
      * When each repo was last shown in the workbench.
      *

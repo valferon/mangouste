@@ -3,7 +3,9 @@
 //! Everything shells out to `git` rather than linking libgit2: the porcelain
 //! formats below are stable, and it keeps the build free of an OpenSSL dependency.
 
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
+use std::path::Path;
 use std::process::{Command, Stdio};
 
 use serde::Serialize;
@@ -45,6 +47,9 @@ pub struct RepoStatus {
     pub upstream: Option<String>,
     pub ahead: u32,
     pub behind: u32,
+    /// Full sha of HEAD, or None before the first commit. Filled in by
+    /// `git_tracking` alone: the porcelain `git_status` reads does not say.
+    pub head: Option<String>,
     pub files: Vec<FileStatus>,
 }
 
@@ -294,16 +299,118 @@ fn parse_commit(line: &str) -> Option<Commit> {
     })
 }
 
+/// Porcelain code of a file git has never been told about.
+const UNTRACKED: &str = "??";
+
+/// Untracked rows a status lists before it starts folding folders.
+///
+/// More than anyone reviews one by one, and far fewer than a `node_modules`
+/// with no `.gitignore` brings.
+const MAX_UNTRACKED_ROWS: usize = 500;
+
+/// Fold whole untracked folders into one `dir/` row each, biggest first, until
+/// at most `cap` rows are left.
+///
+/// Biggest first so the stray `node_modules` goes and the twelve files a session
+/// has just written stay readable beside it. `folders` are the ones git itself
+/// would fold: everything under them is untracked. Loose files are never
+/// dropped, since a row left out silently is one a "discard all" says nothing
+/// about. `files` is in git's order, which keeps a folder's files together.
+fn fold_untracked(files: &[String], folders: &[String], cap: usize) -> Vec<String> {
+    let folders: HashSet<&str> = folders
+        .iter()
+        .map(String::as_str)
+        .filter(|path| path.ends_with('/'))
+        .collect();
+    let folder_of = |path: &str| {
+        path.match_indices('/')
+            .find_map(|(at, _)| folders.get(&path[..=at]).copied())
+    };
+
+    let mut counts: HashMap<&str, usize> = HashMap::new();
+    for folder in files.iter().filter_map(|path| folder_of(path)) {
+        *counts.entry(folder).or_default() += 1;
+    }
+    let mut biggest: Vec<(&str, usize)> = counts.into_iter().collect();
+    biggest.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+
+    let mut rows = files.len();
+    let mut folded: HashSet<&str> = HashSet::new();
+    for (folder, count) in biggest {
+        if rows <= cap {
+            break;
+        }
+        rows -= count - 1;
+        folded.insert(folder);
+    }
+
+    let mut out: Vec<String> = Vec::with_capacity(rows);
+    for path in files {
+        match folder_of(path).filter(|folder| folded.contains(folder)) {
+            None => out.push(path.clone()),
+            Some(folder) if out.last().is_none_or(|row| row != folder) => {
+                out.push(folder.to_string());
+            }
+            Some(_) => {}
+        }
+    }
+    out
+}
+
+/// Keep a huge pile of untracked files from becoming as many rows.
+///
+/// The second status is only paid for by a repo already past the cap, and is
+/// what knows which folders hold nothing tracked.
+fn cap_untracked(cwd: &str, files: Vec<FileStatus>) -> Result<Vec<FileStatus>, String> {
+    let (untracked, tracked): (Vec<FileStatus>, Vec<FileStatus>) =
+        files.into_iter().partition(|file| file.code == UNTRACKED);
+    if untracked.len() <= MAX_UNTRACKED_ROWS {
+        return Ok(tracked.into_iter().chain(untracked).collect());
+    }
+    let folders: Vec<String> = git(
+        cwd,
+        &["status", "--porcelain=v1", "-z", "--untracked-files=normal"],
+    )?
+    .split('\0')
+    .filter_map(|record| record.strip_prefix("?? "))
+    .map(str::to_string)
+    .collect();
+    let paths: Vec<String> = untracked.into_iter().map(|file| file.path).collect();
+    let rows = fold_untracked(&paths, &folders, MAX_UNTRACKED_ROWS)
+        .into_iter()
+        .map(|path| FileStatus {
+            code: UNTRACKED.to_string(),
+            path,
+            original_path: None,
+            staged: false,
+            unstaged: true,
+        });
+    Ok(tracked.into_iter().chain(rows).collect())
+}
+
 /// Working tree status plus branch tracking info.
 #[tauri::command(async)]
 pub fn git_status(cwd: String) -> Result<RepoStatus, String> {
-    let stdout = git(&cwd, &["status", "--porcelain=v1", "--branch", "-z"])?;
+    // Every new file by name. git's default folds a new folder into one `dir/`
+    // row, which has no diff to open and which a discard counts as one file.
+    // An untracked nested repo still comes back as `dir/`.
+    let stdout = git(
+        &cwd,
+        &[
+            "status",
+            "--porcelain=v1",
+            "--branch",
+            "-z",
+            "--untracked-files=all",
+        ],
+    )?;
 
     let mut status = RepoStatus {
         branch: None,
         upstream: None,
         ahead: 0,
         behind: 0,
+        head: None,
         files: Vec::new(),
     };
 
@@ -339,6 +446,7 @@ pub fn git_status(cwd: String) -> Result<RepoStatus, String> {
         });
     }
 
+    status.files = cap_untracked(&cwd, status.files)?;
     Ok(status)
 }
 
@@ -386,6 +494,7 @@ pub fn git_tracking(cwd: String) -> Result<RepoStatus, String> {
         upstream: None,
         ahead: 0,
         behind: 0,
+        head: None,
         files: Vec::new(),
     };
 
@@ -397,11 +506,17 @@ pub fn git_tracking(cwd: String) -> Result<RepoStatus, String> {
         .ok()
         .map(|out| out.trim().to_string())
         .filter(|name| !name.is_empty());
+    // Kept, and not only tested for: a commit on a branch with no upstream, an
+    // amend and a rebase can all leave ahead and behind where they were.
+    status.head = git(&cwd, &["rev-parse", "--verify", "--quiet", "HEAD"])
+        .ok()
+        .map(|out| out.trim().to_string())
+        .filter(|sha| !sha.is_empty());
     let Some(branch) = branch else {
         // Not a branch. Whether that is a detached HEAD or not a repo at all is
         // the difference between having a HEAD and not, and only one of the two
         // is something to show.
-        if git(&cwd, &["rev-parse", "--verify", "--quiet", "HEAD"]).is_ok() {
+        if status.head.is_some() {
             status.branch = Some("HEAD (no branch)".to_string());
         }
         return Ok(status);
@@ -409,7 +524,7 @@ pub fn git_tracking(cwd: String) -> Result<RepoStatus, String> {
 
     // No commit yet: there is a branch, it just points at nothing, so there is
     // no upstream comparison to make either.
-    if git(&cwd, &["rev-parse", "--verify", "--quiet", "HEAD"]).is_err() {
+    if status.head.is_none() {
         status.branch = Some(format!("No commits yet on {branch}"));
         return Ok(status);
     }
@@ -490,7 +605,8 @@ fn patch_cut_marker() -> String {
 /// means the exit status is only meaningful when nothing was cut.
 ///
 /// `allow_diff_exit` tolerates exit 1, which `diff --no-index` uses to mean
-/// "the files differ" rather than to report a failure.
+/// "the files differ" rather than to report a failure. A path it could not read
+/// is exit 1 as well, with the reason on stderr and no patch to show for it.
 fn git_patch(cwd: &str, args: &[&str], allow_diff_exit: bool) -> Result<String, String> {
     let mut child = git_command(cwd)
         .args(args)
@@ -519,7 +635,8 @@ fn git_patch(cwd: &str, args: &[&str], allow_diff_exit: bool) -> Result<String, 
     let rest = child
         .wait_with_output()
         .map_err(|e| format!("failed to run git: {e}"))?;
-    let differed = allow_diff_exit && rest.status.code() == Some(1);
+    let unread = bytes.is_empty() && !rest.stderr.trim_ascii().is_empty();
+    let differed = allow_diff_exit && rest.status.code() == Some(1) && !unread;
     if !cut && !rest.status.success() && !differed {
         return Err(String::from_utf8_lossy(&rest.stderr).trim().to_string());
     }
@@ -592,6 +709,40 @@ pub fn git_show_file(cwd: String, sha: String, path: String) -> Result<String, S
         ],
         false,
     )
+}
+
+/// Largest base text handed to the editor's change marks.
+///
+/// Past this the marks are not worth their diff on every keystroke, and the
+/// editor will not open a file this big in the first place.
+const MAX_BASE_BYTES: usize = 2 * 1024 * 1024;
+
+/// The file as the index has it, which is what the editor marks changes against.
+///
+/// The index and not `HEAD`, as VS Code does it: staging a change is saying you
+/// are done with it, and its mark leaves the gutter when you do. `None` for
+/// anything with no such text: an untracked file, one outside a repo, a binary,
+/// or one too large. None of those is an error to show beside a file that opened
+/// perfectly well, so none is reported as one.
+#[tauri::command(async)]
+pub fn git_base_text(path: String) -> Option<String> {
+    let file = std::path::Path::new(&path);
+    let dir = file.parent()?.to_str().filter(|dir| !dir.is_empty())?;
+    let name = file.file_name()?.to_str()?;
+    // `./` makes the path relative to the directory git runs in; without it a
+    // name in a subdirectory is looked up from the top of the tree.
+    let spec = format!(":./{name}");
+    let output = git_command(dir)
+        .args(["show", "--no-textconv", "--end-of-options", &spec])
+        .output()
+        .ok()?;
+    if !output.status.success() || output.stdout.len() > MAX_BASE_BYTES {
+        return None;
+    }
+    if output.stdout.contains(&0) {
+        return None;
+    }
+    String::from_utf8(output.stdout).ok()
 }
 
 /// Diff for a single path, capped like `git_show`. `staged` selects the index
@@ -1403,8 +1554,25 @@ pub fn git_discard(
         let mut args = vec!["clean", "-ffdq", "--"];
         args.extend(paths);
         git(&cwd, &args)?;
+        drop_emptied_folders(&cwd, &untracked);
     }
     Ok(())
+}
+
+/// Remove the folders that deleting `paths` has emptied, innermost first.
+///
+/// `clean` takes a folder away only when it is handed the folder, and the status
+/// lists a new one by its files. `remove_dir` refuses one with anything in it,
+/// which is what ends the climb.
+fn drop_emptied_folders(cwd: &str, paths: &[String]) {
+    for path in paths {
+        let folders = Path::new(path).ancestors().skip(1);
+        for folder in folders.take_while(|folder| !folder.as_os_str().is_empty()) {
+            if std::fs::remove_dir(Path::new(cwd).join(folder)).is_err() {
+                break;
+            }
+        }
+    }
 }
 
 /* ---------- blame ---------- */
@@ -1781,6 +1949,130 @@ mod tracking_tests {
         assert!(git_range_files(".".into(), range).is_err());
     }
 
+    fn listed(dir: &Path) -> Vec<String> {
+        let mut paths: Vec<String> = git_status(dir.to_string_lossy().into_owned())
+            .expect("status")
+            .files
+            .into_iter()
+            .map(|file| file.path)
+            .collect();
+        paths.sort();
+        paths
+    }
+
+    /// git's default folds a new folder into one `dir/` row, which has no diff
+    /// to show and which a discard counts as one file.
+    #[test]
+    fn status_lists_each_file_of_a_new_folder() {
+        let dir = repo("new-folder");
+        commit(&dir, "one");
+        std::fs::create_dir_all(dir.join("src/deep")).expect("mkdir");
+        for path in ["src/a.ts", "src/deep/b.ts"] {
+            std::fs::write(dir.join(path), "x\n").expect("write");
+        }
+        assert_eq!(listed(&dir), vec!["src/a.ts", "src/deep/b.ts"]);
+        let patch = git_diff_file(
+            dir.to_string_lossy().into_owned(),
+            "src/deep/b.ts".into(),
+            None,
+        )
+        .expect("a patch");
+        assert!(patch.contains("+x"), "{patch}");
+    }
+
+    /// `clean` takes a folder away only when handed the folder, and a new one is
+    /// listed by its files.
+    #[test]
+    fn discarding_every_file_of_a_new_folder_takes_the_folder() {
+        let dir = repo("discard-new-folder");
+        commit(&dir, "one");
+        std::fs::create_dir_all(dir.join("src/new/deep")).expect("mkdir");
+        for path in ["src/kept.ts", "src/new/a.ts", "src/new/deep/b.ts"] {
+            std::fs::write(dir.join(path), "x\n").expect("write");
+        }
+        let cwd = dir.to_string_lossy().into_owned();
+        let discard = |paths: &[&str]| {
+            let paths = paths.iter().map(|path| path.to_string()).collect();
+            git_discard(cwd.clone(), Vec::new(), paths).expect("discard");
+        };
+        discard(&["src/new/a.ts"]);
+        assert!(dir.join("src/new/deep/b.ts").exists(), "still in use");
+        std::fs::write(dir.join("src/new/a.ts"), "x\n").expect("write");
+        discard(&["src/new/a.ts", "src/new/deep/b.ts"]);
+        assert!(!dir.join("src/new").exists());
+        assert!(dir.join("src/kept.ts").exists());
+    }
+
+    #[test]
+    fn a_stray_dependency_folder_stays_one_row() {
+        let dir = repo("stray-modules");
+        commit(&dir, "one");
+        std::fs::create_dir_all(dir.join("src")).expect("mkdir");
+        std::fs::write(dir.join("src/a.ts"), "x\n").expect("write");
+        std::fs::create_dir_all(dir.join("node_modules/pkg")).expect("mkdir");
+        for index in 0..=MAX_UNTRACKED_ROWS {
+            std::fs::write(dir.join(format!("node_modules/pkg/{index}.js")), "").expect("write");
+        }
+        assert_eq!(listed(&dir), vec!["node_modules/", "src/a.ts"]);
+    }
+
+    #[test]
+    fn untracked_folders_are_folded_biggest_first_until_they_fit() {
+        let files = |dir: &str, count: usize| -> Vec<String> {
+            (0..count).map(|n| format!("{dir}{n}")).collect()
+        };
+        let all = [files("big/", 9), files("mid/", 4), files("small/", 2)].concat();
+        let folders: Vec<String> = ["big/", "loose", "mid/", "small/"].map(String::from).into();
+
+        assert_eq!(fold_untracked(&all, &folders, 15), all, "they fit");
+        assert_eq!(
+            fold_untracked(&all, &folders, 7),
+            [
+                vec!["big/".to_string()],
+                files("mid/", 4),
+                files("small/", 2)
+            ]
+            .concat()
+        );
+        // Nothing left to fold is not a reason to hide a row.
+        assert_eq!(
+            fold_untracked(&all, &folders, 1),
+            vec!["big/", "mid/", "small/"]
+        );
+    }
+
+    /// Exit 1 is how `--no-index` says "they differ", and also how it says it
+    /// could not read the path.
+    #[test]
+    fn a_failed_no_index_diff_is_an_error_not_an_empty_patch() {
+        let dir = repo("no-index");
+        commit(&dir, "one");
+        let cwd = dir.to_string_lossy().into_owned();
+        let err = git_diff_file(cwd.clone(), "gone.txt".into(), None).expect_err("an error");
+        assert!(err.contains("gone.txt"), "{err}");
+
+        // An empty new file differs from nothing by its header alone.
+        std::fs::write(dir.join("empty.txt"), "").expect("write");
+        let patch = git_diff_file(cwd, "empty.txt".into(), None).expect("a patch");
+        assert!(patch.contains("new file mode"), "{patch}");
+    }
+
+    /// Neither count moves for a branch with no upstream, so the sha is all a
+    /// poll has to see a commit by.
+    #[test]
+    fn tracking_reports_the_head_a_commit_moves() {
+        let dir = repo("head");
+        assert_eq!(tracking(&dir).head, None, "no commit yet");
+        commit(&dir, "one");
+        let first = tracking(&dir).head.expect("a head");
+        assert_eq!(first, run(&dir, &["rev-parse", "HEAD"]).trim());
+        commit(&dir, "two");
+        let second = tracking(&dir).head.expect("a head");
+        assert_ne!(first, second);
+        run(&dir, &["checkout", "--quiet", "--detach"]);
+        assert_eq!(tracking(&dir).head, Some(second), "detached has one too");
+    }
+
     #[test]
     fn a_branch_with_no_commits_keeps_its_name() {
         // `rev-parse --abbrev-ref HEAD` fails outright here, which is the reason
@@ -1938,6 +2230,35 @@ mod tracking_tests {
         let error =
             git_blame(dir.join("new.txt").to_string_lossy().into_owned()).expect_err("untracked");
         assert!(error.contains("no such path"), "{error}");
+    }
+
+    #[test]
+    fn the_base_text_is_what_is_staged_not_what_is_committed() {
+        let dir = repo("base-text");
+        let file = dir.join("sub").join("f.txt");
+        std::fs::create_dir_all(dir.join("sub")).expect("mkdir");
+        std::fs::write(&file, "one\n").expect("write");
+        run(&dir, &["add", "."]);
+        run(&dir, &["commit", "--quiet", "-m", "first"]);
+        let path = file.to_string_lossy().into_owned();
+
+        std::fs::write(&file, "one\ntwo\n").expect("write");
+        assert_eq!(git_base_text(path.clone()).as_deref(), Some("one\n"));
+        run(&dir, &["add", "."]);
+        assert_eq!(git_base_text(path).as_deref(), Some("one\ntwo\n"));
+    }
+
+    #[test]
+    fn a_file_with_no_base_text_is_none_rather_than_an_error() {
+        let dir = repo("base-text-none");
+        std::fs::write(dir.join("new.txt"), "hello\n").expect("write");
+        std::fs::write(dir.join("blob"), b"a\0b").expect("write");
+        run(&dir, &["add", "blob"]);
+        let at = |name: &str| dir.join(name).to_string_lossy().into_owned();
+        assert_eq!(git_base_text(at("new.txt")), None);
+        assert_eq!(git_base_text(at("blob")), None);
+        assert_eq!(git_base_text(at("not-there")), None);
+        assert_eq!(git_base_text("/".to_string()), None);
     }
 
     #[test]

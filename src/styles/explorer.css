@@ -1,0 +1,43 @@
+/* ---------- git marks in the file tree ----------
+   The name takes the colour and the row ends in git's letter, so the state is
+   never told by colour alone. The file's own glyph keeps its tone: that one
+   says what the file is, not what happened to it. */
+
+.tree-row[data-git="modified"] {
+  --git-mark: var(--git-modified);
+}
+
+.tree-row[data-git="added"],
+.tree-row[data-git="untracked"],
+.tree-row[data-git="renamed"] {
+  --git-mark: var(--git-added);
+}
+
+.tree-row[data-git="conflict"] {
+  --git-mark: var(--git-removed);
+}
+
+.tree-row[data-git] .label {
+  color: var(--git-mark);
+}
+
+.tree-mark {
+  flex: 0 0 auto;
+  min-width: 14px;
+  margin-left: auto;
+  padding-right: 4px;
+  text-align: center;
+  font-size: var(--text-xs);
+  color: var(--git-mark);
+}
+
+/* A folder has no letter of its own: a dot says "something in here". */
+.tree-mark:empty::before {
+  content: "";
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  border-radius: var(--radius-full);
+  background: currentColor;
+  opacity: 0.7;
+}

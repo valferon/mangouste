@@ -12,12 +12,14 @@ import {
   gitTracking,
 } from "../lib/ipc";
 import { useMenu } from "../lib/menu";
+import { Sheet } from "./Sheet";
 import type { BranchList, PullOutcome } from "../lib/types";
 import {
   branchLabel,
   canFastForward,
   describeNews,
   newsKey,
+  refsMoved,
   syncAction,
   syncCounts,
   syncTitle,
@@ -99,7 +101,10 @@ interface BranchStatusProps {
    * network, so the counts only move when something else fetches.
    */
   watch: boolean;
-  /** Bumped after a pull, so panes reading the same repo re-read it. */
+  /**
+   * The repo moved, so panes reading it should re-read: a pull or a switch made
+   * here, or refs the poll found somewhere else than it left them.
+   */
   onChanged: () => void;
   /**
    * A pull landed, with the commits it took on.
@@ -190,16 +195,25 @@ export function BranchStatus({
    * Only the automatic checks announce: a read the user asked for is a read they
    * are already looking at, and a dialog on top of their own click is a dialog
    * telling them what they just did.
+   *
+   * `tell` passes a repo that moved on to the panes that show it. Nobody else
+   * is watching for a commit made by a session or in a terminal tab, and this
+   * poll sees it anyway. Off for a read that follows `onChanged`: the panes are
+   * already re-reading then, and telling them again would do it all twice.
    */
   const read = useCallback(
-    async (announce: boolean) => {
+    async (announce: boolean, tell = true) => {
       if (!cwd) return;
       const mine = generation.current;
       try {
         const next = await gitTracking(cwd);
         if (mine !== generation.current) return;
+        const seen = lastSeen.get(cwd);
         setTracking(next);
-        lastSeen.set(cwd, { tracking: next, dirty: lastSeen.get(cwd)?.dirty ?? false });
+        // Before telling anyone: the bump that causes comes back here as a read,
+        // which has to find these refs already seen.
+        lastSeen.set(cwd, { tracking: next, dirty: seen?.dirty ?? false });
+        if (tell && refsMoved(seen?.tracking ?? null, next)) onChanged();
         if (!announce) return;
         const news = upstreamNews(next);
         if (!news) return;
@@ -214,7 +228,7 @@ export function BranchStatus({
         if (mine === generation.current) setTracking(null);
       }
     },
-    [cwd],
+    [cwd, onChanged],
   );
 
   /** Ask the remote, then re-read. Failures here are silent by design. */
@@ -270,7 +284,7 @@ export function BranchStatus({
       } finally {
         if (mine === generation.current) setBusy(null);
       }
-      await read(false);
+      await read(false, false);
     },
     [cwd, onChanged, onPulled, read],
   );
@@ -322,7 +336,7 @@ export function BranchStatus({
       } finally {
         if (mine === generation.current) setBusy(null);
       }
-      await read(false);
+      await read(false, false);
     },
     [cwd, onChanged, onNotice, read],
   );
@@ -344,9 +358,13 @@ export function BranchStatus({
 
   // Refs on disk, polled. Cheap enough to run whenever the window is on screen,
   // and pointless when it is not.
+  const seenToken = useRef(refreshToken);
   useEffect(() => {
+    // A bump went to every pane at once, so this read is not news to them.
+    const bumped = seenToken.current !== refreshToken;
+    seenToken.current = refreshToken;
     if (!cwd) return;
-    void read(false);
+    void read(false, !bumped);
     const timer = window.setInterval(() => {
       if (document.visibilityState === "visible") void read(false);
     }, READ_MS);
@@ -559,16 +577,6 @@ function BranchPicker({
 }: BranchPickerProps) {
   // On the window rather than on the input: the click that opened this left
   // focus on the chip, and Escape has to close it from there too.
-  useEffect(() => {
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== "Escape") return;
-      event.stopPropagation();
-      onClose();
-    };
-    window.addEventListener("keydown", onKeyDown, true);
-    return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [onClose]);
-
   /** Enter takes the first match, or creates what was typed when there is none. */
   const submit = () => {
     if (rows.length > 0) return onPick(rows[0]);
@@ -666,28 +674,24 @@ function PullPrompt({
   onPull,
   onClose,
 }: PullPromptProps) {
-  useEffect(() => {
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== "Escape") return;
-      event.stopPropagation();
-      onClose();
-    };
-    window.addEventListener("keydown", onKeyDown, true);
-    return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [onClose]);
-
   return (
-    <div className="quickopen-scrim" onMouseDown={(event) => event.button === 0 && onClose()}>
-      <div className="settings pull-prompt" onMouseDown={(event) => event.stopPropagation()}>
-        <div className="pane-header">
-          <span>Upstream changes</span>
-          <div className="actions">
-            <button className="toggle-button" onClick={onClose}>
-              ×
+    <Sheet
+      title="Upstream changes"
+      className="pull-prompt"
+      onClose={onClose}
+      actions={
+        <>
+          <button className="button" onClick={onClose}>
+            {news.diverged ? "Close" : "Not now"}
+          </button>
+          {!news.diverged && (
+            <button className="button button-primary" disabled={busy} onClick={onPull}>
+              {busy ? "Pulling…" : "Pull"}
             </button>
-          </div>
-        </div>
-
+          )}
+        </>
+      }
+    >
         <div className="pull-prompt-body">
           <p>
             <code>{branch}</code> is {describeNews(news)}.
@@ -695,9 +699,7 @@ function PullPrompt({
           {news.diverged ? (
             <p className="setting-hint">
               You also have {ahead === 1 ? "1 commit" : `${ahead} commits`} the upstream does
-              not, so a fast-forward is not possible — reconciling the two is a merge or a
-              rebase, and which one it should be is not a choice this dialog gets to make.
-              Source Control has both.
+              not, so this takes a merge or a rebase. Source Control has both.
             </p>
           ) : (
             <p className="setting-hint">
@@ -707,18 +709,6 @@ function PullPrompt({
           )}
           {error && <p className="pull-prompt-error">{error}</p>}
         </div>
-
-        <div className="pull-prompt-actions">
-          <button className="secondary-button" onClick={onClose}>
-            {news.diverged ? "Close" : "Not now"}
-          </button>
-          {!news.diverged && (
-            <button className="primary-button" disabled={busy} onClick={onPull}>
-              {busy ? "Pulling…" : "Pull"}
-            </button>
-          )}
-        </div>
-      </div>
-    </div>
+    </Sheet>
   );
 }

@@ -1,0 +1,74 @@
+/* ---------- design tokens ----------
+   The scale every surface is built from. Colours are not here: palettes live in
+   themes.css, which is generated, and a theme switch must leave type, spacing
+   and geometry exactly where they were. What is here that *looks* like a colour
+   is a role mixed out of the palette, so it follows whichever theme is on.
+
+   New rules take their values from this file. The older ones in styles.css
+   spell theirs out, and move over as they are touched. */
+
+:root {
+  /* Type. Five steps and no more: a sixth is a heading that should have been
+     one of these with a different weight. */
+  --text-2xs: 10px;
+  --text-xs: 11px;
+  --text-sm: 12px;
+  --text-md: 13px;
+  --text-lg: 15px;
+  --text-xl: 20px;
+
+  /* Spacing, on a 4px grid with one half step for icon gaps. */
+  --space-1: 4px;
+  --space-2: 6px;
+  --space-3: 8px;
+  --space-4: 12px;
+  --space-5: 16px;
+  --space-6: 24px;
+
+  /* Corners: controls, cards, sheets. */
+  --radius-sm: 4px;
+  --radius-md: 6px;
+  --radius-lg: 10px;
+  --radius-full: 999px;
+
+  /* Control heights, so a button beside an input lines up without a nudge. */
+  --control-sm: 22px;
+  --control-md: 26px;
+  --control-lg: 32px;
+
+  /* Surfaces by role. Chrome is what frames the work; raised is what floats
+     over it. */
+  --surface-chrome: var(--bg-panel);
+  --surface-content: var(--bg);
+  --surface-raised: var(--bg-elevated);
+  --border-subtle: color-mix(in srgb, var(--border) 60%, transparent);
+  --hover-tint: color-mix(in srgb, var(--fg) 7%, transparent);
+  --press-tint: color-mix(in srgb, var(--fg) 12%, transparent);
+  --accent-tint: color-mix(in srgb, var(--accent) 12%, transparent);
+  --accent-line: color-mix(in srgb, var(--accent) 45%, transparent);
+  --danger-tint: color-mix(in srgb, var(--red) 12%, transparent);
+  --warn-tint: color-mix(in srgb, var(--amber) 16%, transparent);
+  --ok-tint: color-mix(in srgb, var(--green) 14%, transparent);
+
+  /* The row a list is on. Tinted rather than grey: the palettes' own active
+     grey is as dark as a pressed button on the light themes. */
+  --row-selected: color-mix(in srgb, var(--accent) 18%, var(--bg-panel));
+
+  /* What git says about a file, wherever its name is listed. Mixed toward the
+     text colour: these are names to be read, forty at a time, and the palettes'
+     own yellow and green are pitched for a single glyph. */
+  --git-modified: color-mix(in srgb, var(--amber) 60%, var(--fg));
+  --git-added: color-mix(in srgb, var(--green) 65%, var(--fg));
+  --git-removed: color-mix(in srgb, var(--red) 80%, var(--fg));
+
+  --shadow-menu: 0 4px 16px var(--shadow-soft);
+  --shadow-sheet: 0 12px 40px var(--shadow-soft);
+  --shadow-soft: color-mix(in srgb, var(--shadow) 45%, transparent);
+
+  /* Only colour and opacity are ever eased. WebKitGTK re-lays out and repaints
+     the whole window for an animated transform under its shared-memory
+     renderer: see `.glyph-bead` in styles.css for what that cost once. */
+  --ease: 110ms ease;
+
+  --focus-ring: 0 0 0 1px var(--surface-content), 0 0 0 3px var(--accent-line);
+}

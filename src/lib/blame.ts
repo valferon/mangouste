@@ -53,7 +53,7 @@ export function blameAge(timestamp: number, nowMs: number = Date.now()): string 
 /** The full story, for the hover. */
 export function blameTitle(commit: BlameCommit): string {
   if (isUncommitted(commit.sha)) {
-    return "Not committed yet — this line exists only in your working tree.";
+    return "Not committed yet. This line exists only in your working tree.";
   }
   const when = new Date(commit.timestamp * 1000);
   const stamp = Number.isFinite(when.getTime()) ? when.toLocaleString() : "";

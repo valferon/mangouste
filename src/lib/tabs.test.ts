@@ -4,6 +4,7 @@ import {
   cleanStoredTabs,
   closingOrder,
   isStoredTab,
+  pickFrontTab,
   restoreTab,
   storedTabId,
   successorTab,
@@ -317,6 +318,12 @@ describe("cleanStoredTabs", () => {
     ]);
   });
 
+  it("drops a kind there is no longer a pane for", () => {
+    // The Schedule tab, as a build that had one left it in the store.
+    const stored = [{ kind: "schedule" }, { kind: "history", cwd: "/a" }];
+    expect(cleanStoredTabs(stored)).toEqual([{ kind: "history", cwd: "/a" }]);
+  });
+
   it("returns [] for a non-array", () => {
     expect(cleanStoredTabs(null)).toEqual([]);
     expect(cleanStoredTabs({ 0: { kind: "dashboard" } })).toEqual([]);
@@ -407,6 +414,38 @@ describe("successorTab", () => {
     expect(successorTab([chatTab, dashboardTab], [dashboardTab.id])?.id).toBe(
       dashboardTab.id,
     );
+  });
+});
+
+describe("pickFrontTab", () => {
+  const repo = "/repos/mangouste";
+  const secondChat: Tab = { ...chatTab, id: "chat|/repos/mangouste|def-456" };
+  const elsewhere: Tab = { ...chatTab, id: "chat|/repos/other|xyz-789", cwd: "/repos/other" };
+  const tabs = [chatTab, secondChat, fileTab, elsewhere, dashboardTab];
+
+  it("keeps a restored file tab of the repo in front", () => {
+    // Moving off it also started a `claude` for the chat nobody asked for.
+    expect(pickFrontTab(tabs, fileTab.id, [], repo)).toBe(fileTab.id);
+  });
+
+  it("comes back to the chat last used in the repo, not the leftmost", () => {
+    const history = [elsewhere.id, secondChat.id, chatTab.id];
+    expect(pickFrontTab(tabs, elsewhere.id, history, repo)).toBe(secondChat.id);
+  });
+
+  it("takes the first chat when nothing in the repo has been in front", () => {
+    expect(pickFrontTab([fileTab, ...tabs], elsewhere.id, [elsewhere.id], repo)).toBe(chatTab.id);
+  });
+
+  it("keeps the dashboard, but does not go back to it for a repo switch", () => {
+    expect(pickFrontTab(tabs, dashboardTab.id, [secondChat.id], repo)).toBe(dashboardTab.id);
+    const history = [elsewhere.id, dashboardTab.id, secondChat.id];
+    expect(pickFrontTab(tabs, elsewhere.id, history, repo)).toBe(secondChat.id);
+  });
+
+  it("does not hold on to a tab that is gone, or to another repo's", () => {
+    expect(pickFrontTab(tabs, "file:/gone.ts", [], repo)).toBe(chatTab.id);
+    expect(pickFrontTab([elsewhere], elsewhere.id, [elsewhere.id], repo)).toBe("");
   });
 });
 

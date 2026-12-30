@@ -32,7 +32,7 @@ const MAX_COALESCED: usize = 256 * 1024;
 
 /// How many read chunks the reader may run ahead of the emitter. 32 chunks is
 /// 512 KB, and that ceiling is all the bound buys: it caps this channel's own
-/// memory. It is not backpressure on a flood, because `app.emit` only queues
+/// memory. It is not backpressure on a flood, because `emit_to` only queues
 /// the event — through `eval` into tao's unbounded event-loop queue — and
 /// returns, so a `yes`-style flood still grows this process, in that queue and
 /// the webview heap where nothing here can see it. The reader parks only when
@@ -196,6 +196,11 @@ pub fn pty_open(
     rows: u16,
     session: Option<String>,
 ) -> Result<TerminalInfo, String> {
+    // A pane that was on this session and has just been closed may still have
+    // its `claude` shutting down, and the shell is about to run another.
+    if let Some(session) = session.as_deref() {
+        chats.wait_session_gone(session);
+    }
     // Serialise the close-then-spawn below: two concurrent opens of one id
     // would both find nothing to close, both spawn a login shell, and the
     // loser's `insert` would drop a `Terminal` whose `Child` neither signals
@@ -281,11 +286,14 @@ pub fn pty_open(
         let app = app.clone();
         let id = id.clone();
         let alive = Arc::clone(&alive);
+        // Only the window showing this terminal is told about it: any other
+        // would parse every chunk of a noisy build to throw it away.
+        let owner = window.label().to_string();
         // Two threads: the reader pumps raw chunks into a bounded channel, and
         // the emitter coalesces short bursts so a flood of output becomes one
         // IPC event rather than one per read. The bound keeps this channel from
         // growing past `OUTPUT_BACKLOG` chunks; it does not throttle a flood,
-        // since `app.emit` returns as soon as the event is queued.
+        // since `emit_to` returns as soon as the event is queued.
         let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(OUTPUT_BACKLOG);
         std::thread::spawn(move || {
             let mut buf = vec![0u8; READ_CHUNK];
@@ -321,7 +329,8 @@ pub fn pty_open(
                         Err(_) => break,
                     }
                 }
-                let _ = app.emit(
+                let _ = app.emit_to(
+                    owner.as_str(),
                     EVENT_DATA,
                     serde_json::json!({
                         "id": id,
@@ -336,7 +345,8 @@ pub fn pty_open(
             // The flag goes first, so a `pty_list` racing this cannot call a
             // terminal alive after the frontend has been told it exited.
             alive.store(false, Ordering::SeqCst);
-            let _ = app.emit(
+            let _ = app.emit_to(
+                owner.as_str(),
                 EVENT_EXIT,
                 serde_json::json!({ "id": id, "instance": instance }),
             );

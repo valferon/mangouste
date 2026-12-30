@@ -1,0 +1,765 @@
+/* ---------- prompts ----------
+   The rail's Prompts view. Three lists under headings that fold: messages for
+   the session in front, messages that open their own, and what runs by itself.
+   The first two are buttons with a border, because a click acts. The third are
+   plain rows: those act on their own, and a click only opens one. */
+
+.prompt-browse {
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.prompts .pane-body {
+  padding-bottom: var(--space-4);
+}
+
+.prompt-browse .icon-button[aria-pressed="true"] {
+  background: var(--press-tint);
+  color: var(--fg);
+}
+
+.prompt-filter {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: var(--space-2);
+  height: var(--control-md);
+  margin: var(--space-1) var(--space-3);
+  padding: 0 2px 0 var(--space-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-content);
+  color: var(--fg-dim);
+}
+
+.prompt-filter:focus-within {
+  border-color: var(--accent);
+}
+
+.prompt-filter input {
+  flex: 1;
+  min-width: 0;
+  padding: 0;
+  border: none;
+  outline: none;
+  background: transparent;
+  color: var(--fg);
+  font-family: inherit;
+  font-size: var(--text-sm);
+}
+
+/* ---------- headings ---------- */
+
+.prompt-section + .prompt-section {
+  margin-top: var(--space-2);
+  border-top: 1px solid var(--border-subtle);
+}
+
+.prompt-section-head,
+.prompt-sub-head {
+  display: flex;
+  align-items: center;
+}
+
+.prompt-section-head {
+  height: 30px;
+  padding-right: 10px;
+}
+
+.prompt-section-toggle,
+.prompt-sub-toggle {
+  display: flex;
+  flex: 1 1 auto;
+  align-items: center;
+  min-width: 0;
+  height: 100%;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--fg-dim);
+  font-family: inherit;
+  font-size: var(--text-xs);
+  text-align: left;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.prompt-section-toggle:disabled,
+.prompt-sub-toggle:disabled {
+  cursor: default;
+}
+
+.prompt-section-toggle:focus-visible,
+.prompt-sub-toggle:focus-visible {
+  outline: none;
+  border-radius: var(--radius-sm);
+  box-shadow: inset 0 0 0 1px var(--accent-line);
+}
+
+.prompt-section-toggle {
+  gap: var(--space-1);
+  padding-left: var(--space-2);
+}
+
+.prompt-section-title {
+  flex: 0 0 auto;
+  color: var(--fg);
+  font-weight: 600;
+}
+
+.prompt-section-hint {
+  min-width: 0;
+  margin-left: var(--space-1);
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.prompt-chevron {
+  font-size: 11px;
+}
+
+[data-folded="false"] > div > button > .prompt-chevron {
+  transform: rotate(90deg);
+}
+
+.prompt-section-tools,
+.prompt-sub-tools {
+  display: flex;
+  flex: 0 0 auto;
+}
+
+.prompt-section-tools .icon-button,
+.prompt-sub-tools .icon-button {
+  width: 22px;
+  padding: 3px;
+}
+
+.prompt-section-empty {
+  padding: 0 var(--space-4) var(--space-2) 22px;
+  color: var(--fg-dim);
+  font-size: var(--text-sm);
+  line-height: 1.5;
+}
+
+.prompt-sub {
+  container: prompt-sub / inline-size;
+  padding-bottom: var(--space-1);
+}
+
+.prompt-sub-head {
+  height: 24px;
+  padding-right: 10px;
+}
+
+.prompt-sub-toggle {
+  gap: var(--space-2);
+  padding-left: 22px;
+}
+
+.prompt-sub-title {
+  overflow: hidden;
+  color: var(--fg-dim);
+  font-weight: 600;
+  text-overflow: ellipsis;
+}
+
+.prompt-sub-hint {
+  flex: 0 0 auto;
+  font-variant-numeric: tabular-nums;
+  opacity: 0.8;
+}
+
+.prompt-sub-toggle:hover:not(:disabled) .prompt-sub-title {
+  color: var(--fg);
+}
+
+/* Said only when it says something: that there is more here, or under the
+   pointer. A column of them down the edge of an open list says nothing. */
+.prompt-sub[data-folded="false"] .prompt-chevron,
+.prompt-sub-tools {
+  opacity: 0;
+  transition: opacity var(--ease);
+}
+
+.prompt-sub-head:hover .prompt-chevron,
+.prompt-sub-head:hover .prompt-sub-tools,
+.prompt-sub-head:focus-within .prompt-chevron,
+.prompt-sub-head:focus-within .prompt-sub-tools {
+  opacity: 1;
+}
+
+/* ---------- a saved message ---------- */
+
+.prompt-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  padding: 0 10px var(--space-3);
+}
+
+.prompt-button {
+  position: relative;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--surface-raised);
+  transition:
+    background var(--ease),
+    border-color var(--ease);
+}
+
+.prompt-button:hover {
+  border-color: var(--accent-line);
+  background: var(--bg-hover);
+}
+
+/* The button is all of the row but the ones that come out over its end, which
+   are its neighbours and not inside it. */
+.prompt-run {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  width: 100%;
+  height: 26px;
+  padding: 0 var(--space-3);
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--fg);
+  font-family: inherit;
+  font-size: var(--text-sm);
+  text-align: left;
+  cursor: pointer;
+}
+
+.prompt-run:active {
+  background: var(--press-tint);
+}
+
+.prompt-run:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
+}
+
+.prompt-glyph {
+  color: var(--fg-dim);
+  font-size: 13px;
+}
+
+/* The one difference worth seeing before the click: this one goes at once. */
+.prompt-button[data-submit="true"] .prompt-glyph {
+  color: var(--accent);
+}
+
+.prompt-label {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Which repo a new-session prompt opens in. */
+.prompt-meta {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 45%;
+  overflow: hidden;
+  color: var(--fg-dim);
+  font-size: var(--text-xs);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Over the button's tail on hover, so showing them never reflows the label. */
+.prompt-actions {
+  position: absolute;
+  top: 1px;
+  right: 2px;
+  bottom: 1px;
+  display: none;
+  align-items: center;
+  padding-left: var(--space-2);
+  background: var(--bg-hover);
+}
+
+.prompt-button:hover .prompt-actions,
+.prompt-run:focus-visible + .prompt-actions,
+.prompt-actions:focus-within {
+  display: flex;
+}
+
+.prompt-button:hover .prompt-meta,
+.prompt-run:focus-visible .prompt-meta {
+  visibility: hidden;
+}
+
+.prompt-actions .icon-button,
+.timed-actions .icon-button {
+  width: 22px;
+  padding: 3px;
+}
+
+.prompt-confirm {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  min-height: 34px;
+  padding: 0 var(--space-2) 0 var(--space-3);
+  border-radius: var(--radius-md);
+  background: var(--danger-tint);
+  font-size: var(--text-sm);
+}
+
+.prompt-sub > .prompt-confirm {
+  margin: 0 10px;
+}
+
+.prompt-danger {
+  color: color-mix(in srgb, var(--red) 75%, var(--fg-bright));
+}
+
+/* ---------- a scheduled one ----------
+   Two columns, the name and what it is set for. The schedules end on one edge,
+   so their times stand under each other and can be read down. */
+
+.timed-row {
+  position: relative;
+  margin: 0 var(--space-2);
+  border-radius: var(--radius-md);
+}
+
+.timed-row:hover {
+  background: var(--bg-hover);
+}
+
+.timed-line {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  height: var(--control-sm);
+  padding: 0 var(--space-2) 0 16px;
+  font-size: var(--text-sm);
+}
+
+.timed-open {
+  flex: 1 1 0;
+  /* Never less than says which one it is, however long its schedule. */
+  min-width: 8ch;
+  height: 100%;
+  padding: 0;
+  overflow: hidden;
+  border: none;
+  background: transparent;
+  color: var(--fg-bright);
+  font: inherit;
+  text-align: left;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+/* In the margin the names already leave, so that a tick moves none of them. */
+.timed-ran {
+  position: absolute;
+  top: 0;
+  left: 2px;
+  display: flex;
+  align-items: center;
+  height: var(--control-sm);
+  color: color-mix(in srgb, var(--green) 85%, var(--fg-bright));
+  font-size: 12px;
+}
+
+/* The whole row is the button's to click, under the ones beside it. */
+.timed-open::after {
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  content: "";
+}
+
+/* Drawn round the row, and not round the name as well. */
+.timed-open:focus-visible {
+  outline: none;
+}
+
+.timed-open:focus-visible::after {
+  border-radius: var(--radius-md);
+  box-shadow: var(--focus-ring);
+}
+
+.timed-when {
+  flex: 0 1 auto;
+  max-width: 65%;
+  overflow: hidden;
+  color: var(--fg-dim);
+  font-variant-numeric: tabular-nums;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.timed-when > .icon {
+  display: inline-block;
+  margin-right: var(--space-1);
+  vertical-align: -1px;
+}
+
+.timed-when[data-due="true"] {
+  color: color-mix(in srgb, var(--accent) 80%, var(--fg-bright));
+  font-weight: 600;
+}
+
+.timed-when[data-never="true"],
+.timed-skipped {
+  color: color-mix(in srgb, var(--red) 75%, var(--fg-bright));
+}
+
+.timed-skipped {
+  margin-top: -4px;
+  padding: 0 var(--space-2) 0 16px;
+  overflow: hidden;
+  font-size: var(--text-xs);
+  line-height: var(--control-sm);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.timed-row[data-paused="true"] .timed-open {
+  color: var(--fg-dim);
+}
+
+/* Between the two, so that it is the name that gives way and the schedule stays
+   where it is. */
+.timed-actions {
+  position: relative;
+  z-index: 1;
+  display: none;
+  flex: 0 0 auto;
+}
+
+/* For the keyboard's focus only: a clicked button keeps the focus too, and would
+   hold these out on its row after the pointer had gone. */
+.timed-row:hover .timed-actions,
+.timed-open:focus-visible + .timed-actions,
+.timed-actions:has(:focus-visible) {
+  display: flex;
+}
+
+/* No room for all three: the schedule steps aside, or there would be buttons and
+   no name to say what they act on. */
+@container prompt-sub (max-width: 359px) {
+  .timed-row:hover .timed-when,
+  .timed-open:focus-visible ~ .timed-when,
+  .timed-actions:has(:focus-visible) + .timed-when {
+    display: none;
+  }
+}
+
+/* ---------- editor ---------- */
+
+.prompt-edit {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+  outline: none;
+}
+
+.prompt-edit-head {
+  padding-left: var(--space-1);
+}
+
+.prompt-back .icon {
+  transform: rotate(180deg);
+}
+
+.prompt-edit-blocked {
+  flex: 0 0 auto;
+  margin: var(--space-1) 10px;
+  padding: var(--space-1) var(--space-3);
+  border-radius: var(--radius-sm);
+  background: var(--warn-tint);
+  color: var(--fg);
+  font-size: var(--text-sm);
+  line-height: 1.5;
+}
+
+/* The label as its title, the text as its body, then one labelled row a choice.
+   The text takes what height is left over; when there is none the whole form
+   scrolls, and the buttons stay in reach at the foot. */
+.prompt-form {
+  container: prompt-form / inline-size;
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+  overflow: auto;
+}
+
+.prompt-form-title {
+  flex: 0 0 auto;
+  padding: var(--space-2) 10px var(--space-3);
+  border: none;
+  background: transparent;
+  color: var(--fg-bright);
+  font-family: inherit;
+  font-size: var(--text-md);
+  font-weight: 600;
+}
+
+.prompt-form-title:focus,
+.prompt-form-text:focus {
+  outline: none;
+}
+
+.prompt-form-text {
+  flex: 1 1 160px;
+  min-height: 110px;
+  padding: var(--space-3) 10px;
+  border: none;
+  border-top: 1px solid var(--border-subtle);
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--surface-content);
+  color: var(--fg);
+  font-family: var(--font-mono);
+  font-size: var(--text-sm);
+  line-height: 1.5;
+  resize: none;
+}
+
+.prompt-form-fields {
+  display: grid;
+  flex: 0 0 auto;
+  grid-template-columns: 38px minmax(0, 1fr);
+  align-items: start;
+  gap: var(--space-4) var(--space-3);
+  padding: var(--space-4) 10px;
+}
+
+.prompt-form-label {
+  padding-top: 6px;
+  color: var(--fg-dim);
+  font-size: var(--text-xs);
+}
+
+/* A label's own column is what a narrow sidebar cannot spare: with it, the
+   modes read "a…", "def…", "e…". */
+@container prompt-form (max-width: 279px) {
+  .prompt-form-fields {
+    grid-template-columns: minmax(0, 1fr);
+    gap: var(--space-1);
+  }
+
+  .prompt-form-label:not(:first-child) {
+    margin-top: var(--space-3);
+  }
+}
+
+.prompt-form-value {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+/* By the length of the word and not in equal shares, which cut "default" and
+   "bypass" short beside an "app" with room to spare. */
+.prompt-form-segmented button {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: var(--space-1);
+  overflow: hidden;
+  font-size: var(--text-xs);
+  text-overflow: ellipsis;
+}
+
+.prompt-form-segmented button[data-active="true"][data-danger="true"] {
+  background: var(--red);
+  color: var(--bg);
+}
+
+.prompt-form-input {
+  min-width: 0;
+  height: var(--control-md);
+  padding: 0 var(--space-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-content);
+  color: var(--fg);
+  font-family: inherit;
+  font-size: var(--text-sm);
+}
+
+.prompt-form-input:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+.prompt-form-input[data-error="true"] {
+  border-color: var(--red);
+}
+
+.prompt-form-mono {
+  font-family: var(--font-mono);
+}
+
+/* A one-off's day and time side by side: the calendar takes the room, the
+   typed time only needs five characters. */
+.prompt-form-once {
+  display: flex;
+  gap: var(--space-1);
+  min-width: 0;
+}
+
+.prompt-form-once input[type="date"] {
+  flex: 1;
+}
+
+.prompt-form-clock {
+  flex: 0 0 7ch;
+  text-align: center;
+}
+
+.prompt-form-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1);
+}
+
+.prompt-form-chip {
+  padding: 1px 7px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-full);
+  background: transparent;
+  color: var(--fg-dim);
+  font-family: inherit;
+  font-size: var(--text-xs);
+  cursor: pointer;
+}
+
+.prompt-form-chip:hover {
+  border-color: var(--accent-line);
+  color: var(--fg);
+}
+
+.prompt-form-chip[data-active="true"] {
+  border-color: var(--accent);
+  color: color-mix(in srgb, var(--accent) 75%, var(--fg-bright));
+}
+
+.prompt-form-hint {
+  color: var(--fg-dim);
+  font-size: var(--text-xs);
+  line-height: 1.4;
+}
+
+.prompt-form-hint[data-error="true"] {
+  color: color-mix(in srgb, var(--red) 75%, var(--fg-bright));
+}
+
+.prompt-form-note {
+  padding-top: 5px;
+  font-size: var(--text-sm);
+}
+
+.prompt-form-check {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-2);
+  color: var(--fg-dim);
+  font-size: var(--text-xs);
+  line-height: 1.4;
+  cursor: pointer;
+}
+
+.prompt-form-footer {
+  position: sticky;
+  bottom: 0;
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: var(--space-2);
+  margin-top: auto;
+  padding: var(--space-3) 10px;
+  border-top: 1px solid var(--border-subtle);
+  background: var(--surface-chrome);
+}
+
+.prompt-form-footer .prompt-form-hint {
+  flex: 1 1 auto;
+}
+
+/* ---------- import, notices, nothing yet ---------- */
+
+.prompt-notice {
+  display: block;
+  width: calc(100% - 20px);
+  margin: var(--space-2) 10px;
+  padding: var(--space-1) var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--fg-dim);
+  font-family: inherit;
+  font-size: var(--text-xs);
+  text-align: left;
+  cursor: pointer;
+}
+
+.prompt-import {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  margin: var(--space-2) 10px;
+  padding: var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface-raised);
+}
+
+.prompt-import-hint {
+  color: var(--fg-dim);
+  font-size: var(--text-xs);
+}
+
+.prompt-import-list {
+  max-height: 160px;
+  margin: 0;
+  padding-left: var(--space-5);
+  overflow-y: auto;
+  font-size: var(--text-sm);
+}
+
+/* Two lines of the prompt itself, so an import shows what it will send. */
+.prompt-import-text {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  margin: 1px 0 var(--space-1);
+  color: var(--fg-dim);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.prompt-import-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: var(--space-2);
+}
+
+.prompt-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: var(--space-2);
+  padding: var(--space-4) 14px;
+  color: var(--fg-dim);
+  font-size: var(--text-sm);
+  line-height: 1.5;
+}
+
+.prompt-empty p {
+  margin: 0 0 var(--space-2);
+}

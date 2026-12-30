@@ -2,7 +2,7 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { copyText } from "../lib/editing";
 import { replaceMatches, revealPath, searchText } from "../lib/ipc";
 import { ClearIcon, FindReplaceIcon, RefreshIcon } from "../lib/icons";
-import type { MatchTarget } from "../lib/findInFile";
+import type { MatchTarget } from "../lib/matchTarget";
 import { useMenu, type MenuEntry } from "../lib/menu";
 import { baseName, parentDir, relativePath } from "../lib/paths";
 import type { FileHit, SearchMatch, SearchOptions, SearchOutcome } from "../lib/types";
@@ -510,7 +510,7 @@ export const SearchPane = memo(function SearchPane({
               className="toggle-button"
               data-active={useRegex}
               onClick={() => setUseRegex((v) => !v)}
-              title="Regular expression — $1 in the replacement is a capture group"
+              title="Regular expression. $1 in the replacement is a capture group"
             >
               .*
             </button>
@@ -536,7 +536,8 @@ export const SearchPane = memo(function SearchPane({
             title="Empty deletes the matched text. Ctrl+Enter replaces everything listed."
           />
           <button
-            className="toggle-button"
+            className="toggle-button icon-button"
+            aria-label="Replace all"
             onClick={replaceAll}
             disabled={writing || busy || pendingMatches === 0}
             title={
@@ -545,7 +546,7 @@ export const SearchPane = memo(function SearchPane({
                 : `Replace ${pendingMatches} match(es) in ${pending.length} file(s)`
             }
           >
-            <FindReplaceIcon /> All
+            <FindReplaceIcon />
           </button>
         </div>
 
@@ -638,7 +639,7 @@ export const SearchPane = memo(function SearchPane({
                   </button>
                   <button
                     className="toggle-button icon-button"
-                    title="Dismiss this file — its matches are left alone"
+                    title="Dismiss this file. Its matches are left alone"
                     disabled={live.length === 0}
                     onClick={() => dismissFile(file)}
                   >

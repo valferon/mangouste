@@ -11,10 +11,10 @@
 //! it wants touched, and Rust re-runs the same matcher over the file to prove
 //! those positions are still matches before it rewrites anything.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use ignore::overrides::OverrideBuilder;
 use ignore::{WalkBuilder, WalkState};
@@ -261,17 +261,51 @@ fn matches_in(text: &str, matcher: &Regex, budget: usize) -> (Vec<SearchMatch>, 
     (found, truncated)
 }
 
+/// How many sweeps each window has asked for, so an older one still walking can
+/// tell it is no longer the newest and stop: the pane searches again on every
+/// pause in typing, and on a large repo each sweep is seconds of eight threads
+/// for a list nobody will see.
+///
+/// Its own map rather than the one `search_files` keeps, or a quick-open in the
+/// same window would cut a running Find short.
+static TEXT_SEARCHES: LazyLock<parking_lot::Mutex<HashMap<String, u64>>> =
+    LazyLock::new(Default::default);
+
 /// Search every file under `root` for `query`.
 ///
 /// Async and parallel: a cold-cache sweep of a large repo is seconds of IO, and
-/// the pane is blocked on it.
+/// the pane is blocked on it. A new search from the same window supersedes the
+/// one before it, which comes back cut short; the pane has already moved on and
+/// discards it.
 #[tauri::command(async)]
 pub fn search_text(
+    window: tauri::Window,
     root: String,
     query: String,
     options: SearchOptions,
 ) -> Result<SearchOutcome, String> {
-    let root_path = PathBuf::from(&root);
+    let label = window.label().to_string();
+    let serial = supersede(&label);
+    let current = || TEXT_SEARCHES.lock().get(&label) == Some(&serial);
+    find_text(&root, &query, &options, current)
+}
+
+/// Make the caller the newest sweep of its window, and say which one that is.
+fn supersede(label: &str) -> u64 {
+    let mut searches = TEXT_SEARCHES.lock();
+    let serial = searches.get(label).map_or(1, |last| last + 1);
+    searches.insert(label.to_string(), serial);
+    serial
+}
+
+/// Body of [`search_text`], with `current` polled to notice it is superseded.
+fn find_text(
+    root: &str,
+    query: &str,
+    options: &SearchOptions,
+    current: impl Fn() -> bool + Sync,
+) -> Result<SearchOutcome, String> {
+    let root_path = PathBuf::from(root);
     if !root_path.is_dir() {
         return Err(format!("not a directory: {root}"));
     }
@@ -283,8 +317,8 @@ pub fn search_text(
         });
     }
 
-    let matcher = Arc::new(build_matcher(&query, &options)?);
-    let overrides = build_overrides(&root_path, &options)?;
+    let matcher = Arc::new(build_matcher(query, options)?);
+    let overrides = build_overrides(&root_path, options)?;
     let respect_gitignore = options.respect_gitignore.unwrap_or(true);
     let cap = options
         .max_matches
@@ -319,6 +353,7 @@ pub fn search_text(
         let total = Arc::clone(&total);
         let truncated = Arc::clone(&truncated);
         let root_path = root_path.clone();
+        let current = &current;
         Box::new(move |entry| {
             let entry = match entry {
                 Ok(entry) => entry,
@@ -330,6 +365,12 @@ pub fn search_text(
             }
             let budget = cap.saturating_sub(total.load(Ordering::Relaxed));
             if budget == 0 {
+                truncated.store(true, Ordering::Relaxed);
+                return WalkState::Quit;
+            }
+            if !current() {
+                // Marked cut short like any other sweep that did not finish, so
+                // it cannot pass for the whole answer.
                 truncated.store(true, Ordering::Relaxed);
                 return WalkState::Quit;
             }
@@ -597,12 +638,36 @@ mod tests {
     }
 
     fn search(dir: &std::path::Path, query: &str, options: SearchOptions) -> SearchOutcome {
-        search_text(
-            dir.to_string_lossy().into_owned(),
-            query.to_string(),
-            options,
-        )
-        .unwrap()
+        find_text(&dir.to_string_lossy(), query, &options, || true).unwrap()
+    }
+
+    /// Typing on starts another sweep, and the one it replaced must not run to
+    /// the end of a large repo first.
+    #[test]
+    fn a_superseded_search_stops_walking() {
+        let dir = scratch("superseded");
+        for index in 0..500 {
+            std::fs::write(dir.join(format!("{index}.txt")), "needle\n").unwrap();
+        }
+        let asked = AtomicUsize::new(0);
+        let current = || asked.fetch_add(1, Ordering::SeqCst) == 0;
+        let found = find_text(&dir.to_string_lossy(), "needle", &options(), current).unwrap();
+
+        // One file read, and at most one more question from each other thread.
+        assert_eq!(found.files.len(), 1);
+        assert!(asked.load(Ordering::SeqCst) <= 9, "{asked:?}");
+        assert!(found.truncated, "a partial answer says so");
+    }
+
+    #[test]
+    fn a_search_supersedes_only_the_ones_of_its_own_window() {
+        let (first, other) = (supersede("test-a"), supersede("test-b"));
+        let newest = |label: &str| TEXT_SEARCHES.lock().get(label).copied();
+        assert_eq!(newest("test-a"), Some(first));
+        let second = supersede("test-a");
+        assert_ne!(first, second);
+        assert_eq!(newest("test-a"), Some(second));
+        assert_eq!(newest("test-b"), Some(other));
     }
 
     /// The shape the pane draws a row from: which line, which column, and the
@@ -943,7 +1008,7 @@ mod tests {
             regex: true,
             ..options()
         };
-        let refused = search_text(dir.to_string_lossy().into_owned(), "(".into(), pattern);
+        let refused = find_text(&dir.to_string_lossy(), "(", &pattern, || true);
         assert!(refused.is_err());
     }
 }

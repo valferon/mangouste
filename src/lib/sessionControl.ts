@@ -12,7 +12,7 @@
  * with a sentence the model can act on.
  */
 
-import { formatRun, nextRun, parseCron } from "./cron";
+import { nextRun, parseCron } from "./cron";
 import { isUnder } from "./fileOps";
 import { deriveLabel, isTimed, type QuickPrompt } from "./quickPrompts";
 import type { ProjectGroup } from "./types";
@@ -79,16 +79,16 @@ export function controlSpawnMode(appMode: string): string {
 
 /**
  * The permission mode a prompt's fresh session starts in, or undefined for the
- * app-wide mode. The one picked in its editor wins; failing that, a timed run
- * of a prompt a session scheduled is held to `controlSpawnMode`.
+ * app-wide mode. The one picked in its editor wins; failing that, a timed
+ * prompt a session wrote is held to `controlSpawnMode`, and "Run Now" on it
+ * too: the click chooses when it runs, not what a session wrote may do.
  */
 export function promptSpawnMode(
-  prompt: Pick<QuickPrompt, "permissionMode" | "origin">,
+  prompt: Pick<QuickPrompt, "permissionMode" | "origin" | "schedule" | "at">,
   appMode: string,
-  timed: boolean,
 ): string | undefined {
   if (prompt.permissionMode) return prompt.permissionMode;
-  return timed && prompt.origin !== null ? controlSpawnMode(appMode) : undefined;
+  return isTimed(prompt) && prompt.origin !== null ? controlSpawnMode(appMode) : undefined;
 }
 
 /** Furthest ahead a one-off may be set. Past this it is a typo, not a plan. */
@@ -274,8 +274,10 @@ export interface ScheduledEntry {
   text: string;
   /** The cron expression, or `once` for a one-off. */
   schedule: string;
-  /** Next run as an ISO timestamp, or null when a cron never fires. */
+  /** Next run as an ISO timestamp, or null when it is paused or never fires. */
   nextRun: string | null;
+  /** Held by the user in the app. A session can see it, and not undo it. */
+  paused: boolean;
   /** Session uuid it follows up in, or null for a new session. */
   session: string | null;
   project: string | null;
@@ -294,12 +296,14 @@ export function describeScheduled(
       const run = parsed.ok ? nextRun(parsed.cron, now) : null;
       next = run ? run.toISOString() : null;
     }
+    const paused = prompt.paused === true;
     return {
       id: prompt.id,
       label: prompt.label,
       text: prompt.text,
       schedule: prompt.schedule ?? "once",
-      nextRun: next,
+      nextRun: paused ? null : next,
+      paused,
       session: prompt.session,
       project: prompt.project,
     };
@@ -364,21 +368,6 @@ export function findSession(
   for (const group of groups) {
     const match = group.sessions.find((session) => session.id === sessionId);
     if (match) return { cwd: group.cwd, file: match.file ?? null };
-  }
-  return null;
-}
-
-/** A one-line summary of when a timed prompt runs, for the Prompts view. */
-export function whenCaption(prompt: Pick<QuickPrompt, "schedule" | "at">, now: Date): string | null {
-  if (prompt.schedule) {
-    const parsed = parseCron(prompt.schedule);
-    if (!parsed.ok) return parsed.error;
-    const next = nextRun(parsed.cron, now);
-    return next ? `next ${formatRun(next, now)}` : "never fires";
-  }
-  if (prompt.at) {
-    const at = new Date(prompt.at);
-    return at.getTime() <= now.getTime() ? "due now" : `once ${formatRun(at, now)}`;
   }
   return null;
 }

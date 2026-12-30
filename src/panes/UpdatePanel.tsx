@@ -7,6 +7,7 @@ import { KEYS, readString, writeString } from "../lib/persist";
 import type { Release } from "../lib/types";
 import { justUpdated, releaseLabel, releaseNotes, shouldAnnounce } from "../lib/update";
 import { Markdown } from "./Markdown";
+import { Sheet } from "./Sheet";
 
 /**
  * How often the releases endpoint is asked whether there is a newer tag.
@@ -229,7 +230,7 @@ export function UpdateStatus({ enabled, onRegister }: UpdateStatusProps) {
       {available && (
         <button
           className="status-update"
-          title={`mangouste ${available.version} is available — you are on ${current}`}
+          title={`mangouste ${available.version} is available. You are on ${current}`}
           onClick={() => setSheet({ kind: "available", release: available })}
         >
           <DownloadIcon />
@@ -266,16 +267,6 @@ function UpdateSheet({
   onDismiss: (version: string) => void;
   onClose: () => void;
 }) {
-  useEffect(() => {
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== "Escape") return;
-      event.stopPropagation();
-      onClose();
-    };
-    window.addEventListener("keydown", onKeyDown, true);
-    return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [onClose]);
-
   const release = sheet.kind === "available" || sheet.kind === "whatsNew" ? sheet.release : null;
   const heading =
     sheet.kind === "whatsNew"
@@ -285,16 +276,37 @@ function UpdateSheet({
         : "Check for updates";
 
   return (
-    <div className="quickopen-scrim" onMouseDown={(event) => event.button === 0 && onClose()}>
-      <div className="settings update" onMouseDown={(event) => event.stopPropagation()}>
-        <div className="pane-header">
-          <span>{heading}</span>
-          <div className="actions">
-            <button className="toggle-button" onClick={onClose}>
-              ×
+    <Sheet
+      title={heading}
+      className="update"
+      onClose={onClose}
+      actions={
+        <>
+          {release && (
+            <button
+             
+      className="button"
+              onClick={() => void openExternal(release.url)}
+            >
+              {sheet.kind === "available" ? "Download" : "Release page"}
             </button>
-          </div>
-        </div>
+          )}
+          {sheet.kind === "available" && (
+            <button
+             
+      className="button"
+              onClick={() => onDismiss(sheet.release.version)}
+            >
+              Skip this version
+            </button>
+          )}
+          <button
+      className="button" onClick={onClose}>
+            Close
+          </button>
+        </>
+      }
+    >
 
         {release && (
           <>
@@ -328,37 +340,15 @@ function UpdateSheet({
         )}
         {sheet.kind === "error" && <div className="empty-note">{sheet.message}</div>}
 
-        <div className="setting-row about-actions">
-          {release && (
-            <button
-              className="toggle-button"
-              onClick={() => void openExternal(release.url)}
-            >
-              {sheet.kind === "available" ? "Download" : "Release page"}
-            </button>
-          )}
-          {sheet.kind === "available" && (
-            <button
-              className="toggle-button"
-              onClick={() => onDismiss(sheet.release.version)}
-            >
-              Skip this version
-            </button>
-          )}
-          <button className="toggle-button" onClick={onClose}>
-            Close
-          </button>
-        </div>
         {sheet.kind === "available" && (
           <p className="setting-hint update-hint">
             Downloads open in your browser. mangouste does not replace itself: a{" "}
             <code>.deb</code> install is apt's to update, and an app cannot swap the
             bundle it is running out of without a signing key this project does not
-            ship. <code>Skip this version</code> silences {sheet.release.version} only — the
+            ship. <code>Skip this version</code> silences {sheet.release.version} only: the
             release after it will still say so.
           </p>
         )}
-      </div>
-    </div>
+    </Sheet>
   );
 }

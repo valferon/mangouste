@@ -18,6 +18,12 @@ import {
 
 type View = "installed" | "browse" | "marketplaces";
 
+const VIEW_LABELS: Record<View, string> = {
+  installed: "Installed",
+  browse: "Browse",
+  marketplaces: "Marketplaces",
+};
+
 interface PluginsPanelProps {
   /** The repo whose project and local scopes count. Null outside a repo. */
   cwd: string | null;
@@ -202,7 +208,7 @@ export function PluginsPanel({ cwd }: PluginsPanelProps) {
         <div className="segmented">
           {(["installed", "browse", "marketplaces"] as View[]).map((option) => (
             <button key={option} data-active={view === option} onClick={() => setView(option)}>
-              {option}
+              {VIEW_LABELS[option]}
             </button>
           ))}
         </div>
@@ -244,14 +250,14 @@ export function PluginsPanel({ cwd }: PluginsPanelProps) {
                       disabled={working || plugin.enabled}
                       onClick={() => void act(plugin.id, "enable", plugin.id, scope)}
                     >
-                      on
+                      On
                     </button>
                     <button
                       data-active={!plugin.enabled}
                       disabled={working || !plugin.enabled}
                       onClick={() => void act(plugin.id, "disable", plugin.id, scope)}
                     >
-                      off
+                      Off
                     </button>
                   </div>
                   <button

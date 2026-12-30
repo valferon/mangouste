@@ -3,23 +3,11 @@ import { formatAppInfo, readAppInfo, type AppInfo } from "../lib/appInfo";
 import { copyText } from "../lib/editing";
 import { openExternal } from "../lib/ipc";
 import { formatChord, SHORTCUT_GROUPS } from "../lib/keybindings";
+import { Sheet } from "./Sheet";
 
 /** Where Help ▸ points. The only hand-written strings in the Help menu. */
 export const REPO_URL = "https://github.com/valferon/mangouste";
 export const ISSUES_URL = `${REPO_URL}/issues`;
-
-/** Escape closes, for both sheets. Registered at the window, like the others. */
-function useEscape(onClose: () => void) {
-  useEffect(() => {
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== "Escape") return;
-      event.stopPropagation();
-      onClose();
-    };
-    window.addEventListener("keydown", onKeyDown, true);
-    return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [onClose]);
-}
 
 /**
  * Help ▸ About.
@@ -30,7 +18,6 @@ function useEscape(onClose: () => void) {
 export function AboutDialog({ onClose }: { onClose: () => void }) {
   const [info, setInfo] = useState<AppInfo | null>(null);
   const [copied, setCopied] = useState(false);
-  useEscape(onClose);
 
   useEffect(() => {
     let cancelled = false;
@@ -49,19 +36,32 @@ export function AboutDialog({ onClose }: { onClose: () => void }) {
   }, [copied]);
 
   return (
-    <div
-      className="quickopen-scrim"
-      onMouseDown={(event) => event.button === 0 && onClose()}
+    <Sheet
+      title="About"
+      className="about"
+      onClose={onClose}
+      actions={
+        info && (
+          <>
+              <button
+                className="button"
+                onClick={() => {
+                  void copyText(formatAppInfo(info));
+                  setCopied(true);
+                }}
+              >
+                {copied ? "copied" : "Copy version info"}
+              </button>
+              <button className="button" onClick={() => void openExternal(REPO_URL)}>
+                Repository
+              </button>
+              <button className="button" onClick={() => void openExternal(ISSUES_URL)}>
+                Report an issue
+              </button>
+          </>
+        )
+      }
     >
-      <div className="settings about" onMouseDown={(event) => event.stopPropagation()}>
-        <div className="pane-header">
-          <span>About</span>
-          <div className="actions">
-            <button className="toggle-button" onClick={onClose}>
-              ×
-            </button>
-          </div>
-        </div>
 
         {info === null ? (
           <div className="empty-note">Reading version…</div>
@@ -93,47 +93,16 @@ export function AboutDialog({ onClose }: { onClose: () => void }) {
               <span className="fact-key">identifier</span>
               <span className="fact-value">{info.identifier}</span>
             </div>
-            <div className="setting-row about-actions">
-              <button
-                className="toggle-button"
-                onClick={() => {
-                  void copyText(formatAppInfo(info));
-                  setCopied(true);
-                }}
-              >
-                {copied ? "copied" : "Copy version info"}
-              </button>
-              <button className="toggle-button" onClick={() => void openExternal(REPO_URL)}>
-                Repository
-              </button>
-              <button className="toggle-button" onClick={() => void openExternal(ISSUES_URL)}>
-                Report an issue
-              </button>
-            </div>
           </>
         )}
-      </div>
-    </div>
+    </Sheet>
   );
 }
 
 /** Help ▸ Keyboard Shortcuts. Rendered straight off the `CHORD` table. */
 export function ShortcutsDialog({ onClose }: { onClose: () => void }) {
-  useEscape(onClose);
   return (
-    <div
-      className="quickopen-scrim"
-      onMouseDown={(event) => event.button === 0 && onClose()}
-    >
-      <div className="settings shortcuts" onMouseDown={(event) => event.stopPropagation()}>
-        <div className="pane-header">
-          <span>Keyboard Shortcuts</span>
-          <div className="actions">
-            <button className="toggle-button" onClick={onClose}>
-              ×
-            </button>
-          </div>
-        </div>
+    <Sheet title="Keyboard Shortcuts" className="shortcuts" onClose={onClose}>
         <div className="shortcuts-body">
           {SHORTCUT_GROUPS.map((group) => (
             <div className="shortcut-group" key={group.title}>
@@ -147,7 +116,6 @@ export function ShortcutsDialog({ onClose }: { onClose: () => void }) {
             </div>
           ))}
         </div>
-      </div>
-    </div>
+    </Sheet>
   );
 }

@@ -17,6 +17,7 @@
 //! a permission prompt for the chats it raised.
 
 use std::collections::HashSet;
+use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use tauri::{AppHandle, Manager, State, WebviewUrl, WebviewWindowBuilder, Window};
@@ -35,6 +36,9 @@ const CASCADE: f64 = 36.0;
 
 /// Fallback size, used only when the asking window will not report its own.
 const DEFAULT_SIZE: (f64, f64) = (1600.0, 1000.0);
+
+/// Poll interval while the exit waits for the sweeps.
+const IDLE_POLL: Duration = Duration::from_millis(5);
 
 /// Labels of windows that are gone but whose children are still being reaped.
 ///
@@ -55,6 +59,24 @@ impl Reaping {
     /// Release `label` once its children are gone.
     pub fn end(&self, label: &str) {
         self.0.lock().remove(label);
+    }
+
+    /// Wait for every sweep to finish, until `deadline` at most. Whether they
+    /// all did.
+    ///
+    /// For the exit, which follows the last window's `Destroyed` within a
+    /// millisecond and would otherwise take that window's sweep down with it.
+    /// `begin` runs before the sweep's thread is started, so none is missed.
+    pub fn wait_idle(&self, deadline: Instant) -> bool {
+        loop {
+            if self.0.lock().is_empty() {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(IDLE_POLL);
+        }
     }
 
     fn labels(&self) -> Vec<String> {
@@ -281,6 +303,34 @@ mod tests {
         assert_eq!(next_label(&taken), "window-3");
         reaping.end("window-2");
         assert_eq!(next_label(&["main".to_string()]), "window-2");
+    }
+
+    #[test]
+    fn wait_idle_returns_once_the_sweep_ends() {
+        let reaping = std::sync::Arc::new(Reaping::default());
+        reaping.begin("main");
+        let started = Instant::now();
+        let sweep = {
+            let reaping = std::sync::Arc::clone(&reaping);
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(100));
+                reaping.end("main");
+            })
+        };
+        assert!(reaping.wait_idle(started + Duration::from_secs(10)));
+        assert!(started.elapsed() >= Duration::from_millis(100));
+        assert!(started.elapsed() < Duration::from_secs(5));
+        sweep.join().unwrap();
+    }
+
+    #[test]
+    fn wait_idle_gives_up_at_the_deadline() {
+        let reaping = Reaping::default();
+        assert!(reaping.wait_idle(Instant::now()));
+        reaping.begin("main");
+        let started = Instant::now();
+        assert!(!reaping.wait_idle(started + Duration::from_millis(60)));
+        assert!(started.elapsed() >= Duration::from_millis(60));
     }
 
     #[test]

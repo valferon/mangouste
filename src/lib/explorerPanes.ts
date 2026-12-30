@@ -10,6 +10,7 @@
  * DOM; the component only renders it.
  */
 
+import { isUnder } from "./fileOps";
 import { isRecord } from "./persist";
 
 export interface ExplorerPane {
@@ -211,6 +212,33 @@ export function followRepoSwitch(panes: ExplorerPane[]): ExplorerPane[] {
   const [first, ...rest] = panes;
   if (!first || first.root === null) return panes;
   return [{ ...first, root: null }, ...rest];
+}
+
+/**
+ * The stack to show a folder link with: some pane's root has to contain `path`.
+ *
+ * With every pane pointed elsewhere the click changed nothing on screen, so the
+ * top one goes back to the repo, as it does on a repo switch. Unchanged when a
+ * pane already covers the folder, or when following the repo would not help.
+ */
+export function panesForReveal(panes: ExplorerPane[], repo: string, path: string): ExplorerPane[] {
+  if (!isUnder(path, repo)) return panes;
+  if (panes.some((pane) => isUnder(path, paneRoot(pane, repo)))) return panes;
+  return followRepoSwitch(panes);
+}
+
+/**
+ * Whether a tree on `root` lists a row for `path` only with dotfiles shown.
+ *
+ * Only the segments below the root count: a pane pointed at `~/.claude` lists
+ * what is inside it either way.
+ */
+export function needsHidden(root: string, path: string): boolean {
+  if (!isUnder(path, root)) return false;
+  return path
+    .slice(root.length)
+    .split("/")
+    .some((segment) => segment.startsWith("."));
 }
 
 /**

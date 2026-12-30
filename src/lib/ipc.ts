@@ -98,6 +98,8 @@ export const clipboardGet = () => invoke<string>("clipboard_get");
 export const clipboardSet = (text: string) => invoke<void>("clipboard_set", { text });
 /** Returns null when the clipboard holds text rather than an image. */
 export const clipboardImage = () => invoke<ClipboardImage | null>("clipboard_image");
+/** An image file read, downscaled and encoded the way a pasted image is. */
+export const imageFile = (path: string) => invoke<ClipboardImage>("image_file", { path });
 
 /* ---------- sessions ---------- */
 
@@ -209,6 +211,17 @@ export const renameSession = (sessionId: string, title: string) =>
 export const retitleSession = (sessionId: string) =>
   invoke<string>("retitle_session", { sessionId });
 
+/**
+ * Subscribe to an event Rust sends to one window: the one that owns the chat or
+ * the terminal it is about.
+ *
+ * Not the global `listen`, which registers for any target and is therefore
+ * handed the other windows' events as well. With two windows open, every stream
+ * frame and terminal chunk was serialised and evaluated in both.
+ */
+const listenHere = <T>(event: string, handler: (payload: T) => void): Promise<UnlistenFn> =>
+  getCurrentWebviewWindow().listen<T>(event, (e) => handler(e.payload));
+
 /* ---------- chat ---------- */
 
 /**
@@ -260,26 +273,19 @@ export const sessionOwner = (sessionId: string) =>
 export const onClaudeMessage = (
   handler: (event: { chatId: string; instance: number; payload: ClaudeFrame }) => void,
 ): Promise<UnlistenFn> =>
-  listen<{ chatId: string; instance: number; payload: ClaudeFrame }>(
-    "claude://message",
-    (e) => handler(e.payload),
-  );
+  listenHere("claude://message", handler);
 
 export const onClaudeStderr = (
   handler: (event: { chatId: string; instance: number; line: string }) => void,
 ): Promise<UnlistenFn> =>
-  listen<{ chatId: string; instance: number; line: string }>("claude://stderr", (e) =>
-    handler(e.payload),
-  );
+  listenHere("claude://stderr", handler);
 
 /** One line of the CLI's `--debug-file`, tailed by Rust. Only flows when the
     chat was spawned with `debug: true`. */
 export const onClaudeDebug = (
   handler: (event: { chatId: string; instance: number; line: string }) => void,
 ): Promise<UnlistenFn> =>
-  listen<{ chatId: string; instance: number; line: string }>("claude://debug", (e) =>
-    handler(e.payload),
-  );
+  listenHere("claude://debug", handler);
 
 /**
  * What is actually executing under the CLI right now, from the Rust /proc
@@ -348,14 +354,12 @@ export const pluginAction = (
 export const onClaudeToolActivity = (
   handler: (event: ToolActivityEvent) => void,
 ): Promise<UnlistenFn> =>
-  listen<ToolActivityEvent>("claude://tool-activity", (e) => handler(e.payload));
+  listenHere("claude://tool-activity", handler);
 
 export const onClaudeExit = (
   handler: (event: { chatId: string; instance: number; code: number | null }) => void,
 ): Promise<UnlistenFn> =>
-  listen<{ chatId: string; instance: number; code: number | null }>("claude://exit", (e) =>
-    handler(e.payload),
-  );
+  listenHere("claude://exit", handler);
 
 /* ---------- terminal ---------- */
 
@@ -373,14 +377,12 @@ export const ptyList = () => invoke<TerminalInfo[]>("pty_list");
 export const onPtyData = (
   handler: (event: { id: string; instance: number; data: string }) => void,
 ): Promise<UnlistenFn> =>
-  listen<{ id: string; instance: number; data: string }>("pty://data", (e) =>
-    handler(e.payload),
-  );
+  listenHere("pty://data", handler);
 
 export const onPtyExit = (
   handler: (event: { id: string; instance: number }) => void,
 ): Promise<UnlistenFn> =>
-  listen<{ id: string; instance: number }>("pty://exit", (e) => handler(e.payload));
+  listenHere("pty://exit", handler);
 
 /* ---------- files ---------- */
 
@@ -406,6 +408,8 @@ export const onTreeChanged = (handler: (dirs: string[]) => void): Promise<Unlist
 export const discoverRepos = (root: string) => invoke<RepoInfo[]>("discover_repos", { root });
 export const searchFiles = (root: string, query: string, limit?: number) =>
   invoke<DirEntryInfo[]>("search_files", { root, query, limit });
+/** Every file in the repo git does not ignore, relative to `root`. Capped. */
+export const listFiles = (root: string) => invoke<string[]>("list_files", { root });
 export const readTextFile = (path: string, maxBytes?: number) =>
   invoke<string>("read_text_file", { path, maxBytes });
 
@@ -419,6 +423,10 @@ export const readTextFile = (path: string, maxBytes?: number) =>
 export const readTextFileMeta = (path: string, maxBytes?: number) =>
   invoke<FileText>("read_text_file_meta", { path, maxBytes });
 
+/** The same, or null when the file still has the mtime it was last read at. */
+export const readTextFileSince = (path: string, knownMs: number) =>
+  invoke<FileText | null>("read_text_file_since", { path, knownMs });
+
 /**
  * Read a file's leading bytes, for the preview `readTextFileMeta` refuses.
  *
@@ -428,6 +436,10 @@ export const readTextFileMeta = (path: string, maxBytes?: number) =>
  */
 export const readFileBytes = (path: string, maxBytes?: number) =>
   invoke<FileBytes>("read_file_bytes", { path, maxBytes });
+
+/** What each absolute path is on disk, in order; null for missing or special. */
+export const statPaths = (paths: string[]) =>
+  invoke<("file" | "dir" | null)[]>("stat_paths", { paths });
 
 /**
  * Hand a file to the desktop's default application.
@@ -594,6 +606,8 @@ export const gitRoot = (cwd: string) => invoke<string | null>("git_root", { cwd 
  * Rejects a path git has no history for — an untracked file — with git's words.
  */
 export const gitBlame = (path: string) => invoke<Blame>("git_blame", { path });
+/** The file as the index has it, or null when there is nothing to compare with. */
+export const gitBaseText = (path: string) => invoke<string | null>("git_base_text", { path });
 
 export const gitStage = (cwd: string, paths: string[]) =>
   invoke<void>("git_stage", { cwd, paths });

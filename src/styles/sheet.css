@@ -1,0 +1,269 @@
+/* ---------- sheets ----------
+   Dialogs over the window: settings, the prompts that hold a close, help. */
+
+.sheet {
+  display: flex;
+  flex-direction: column;
+  width: min(520px, 92vw);
+  max-height: calc(100vh - 140px);
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--surface-raised);
+  box-shadow: var(--shadow-sheet);
+}
+
+/* It takes the focus so the keyboard is inside; the scrim already says it is on. */
+.sheet:focus {
+  outline: none;
+}
+
+.sheet-narrow {
+  width: min(440px, 92vw);
+}
+
+.sheet-head {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: space-between;
+  padding: var(--space-3) var(--space-3) var(--space-3) var(--space-5);
+}
+
+.sheet-title {
+  color: var(--fg-bright);
+  font-size: var(--text-md);
+  font-weight: 600;
+}
+
+.sheet-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: var(--control-md);
+  height: var(--control-md);
+  padding: 0;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: none;
+  color: var(--fg-dim);
+  cursor: pointer;
+  font-size: 13px;
+}
+
+.sheet-close:hover {
+  background: var(--hover-tint);
+  color: var(--fg);
+}
+
+.sheet-actions {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: var(--space-3);
+  padding: var(--space-4) var(--space-5);
+}
+
+.sheet-actions .spacer {
+  flex: 1;
+}
+
+.sheet-actions .button {
+  height: var(--control-md);
+  padding: 0 var(--space-4);
+  font-size: var(--text-sm);
+}
+
+/* ---------- unsaved files ---------- */
+
+.unsaved-files {
+  padding: 0 var(--space-5);
+  overflow-y: auto;
+}
+
+.unsaved-files p {
+  margin: 0 0 var(--space-3);
+  color: var(--fg-dim);
+  font-size: var(--text-sm);
+}
+
+.unsaved-file {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: 3px 0;
+  font-size: var(--text-md);
+}
+
+.unsaved-dir {
+  overflow: hidden;
+  color: var(--fg-dim);
+  font-size: var(--text-xs);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ---------- settings ---------- */
+
+.settings-sheet {
+  width: min(820px, 94vw);
+  height: min(600px, calc(100vh - 140px));
+}
+
+.settings-body {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.settings-nav {
+  display: flex;
+  flex: 0 0 168px;
+  flex-direction: column;
+  gap: 1px;
+  padding: var(--space-3);
+  border-right: 1px solid var(--border-subtle);
+}
+
+.settings-nav button {
+  height: 28px;
+  padding: 0 10px;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: none;
+  color: var(--fg);
+  cursor: pointer;
+  font-family: inherit;
+  font-size: var(--text-md);
+  text-align: left;
+}
+
+.settings-nav button:hover {
+  background: var(--hover-tint);
+}
+
+.settings-nav button[data-active="true"] {
+  background: var(--accent-tint);
+  color: var(--fg-bright);
+  font-weight: 600;
+}
+
+.settings-page {
+  flex: 1;
+  min-width: 0;
+  padding: var(--space-1) var(--space-6) var(--space-6);
+  overflow-y: auto;
+}
+
+/* The two panels that are lists bring their own margins. */
+.settings-page[data-section="accounts"],
+.settings-page[data-section="plugins"] {
+  padding: var(--space-3) var(--space-3) var(--space-5);
+}
+
+.setting {
+  display: flex;
+  align-items: center;
+  gap: var(--space-6);
+  padding: var(--space-4) 0;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.setting:last-of-type {
+  border-bottom: none;
+}
+
+.setting-text {
+  flex: 1;
+  min-width: 0;
+}
+
+.setting-title {
+  color: var(--fg-bright);
+  font-size: var(--text-md);
+}
+
+.setting-what,
+.setting-note {
+  max-width: 58ch;
+  margin: 3px 0 0;
+  color: var(--fg-dim);
+  font-size: var(--text-sm);
+  line-height: 1.45;
+}
+
+.setting-note {
+  margin-top: var(--space-4);
+}
+
+.setting-control {
+  display: flex;
+  flex: none;
+  justify-content: flex-end;
+}
+
+.setting-control select {
+  min-width: 170px;
+}
+
+.setting-input,
+.setting-row input {
+  width: 240px;
+  height: var(--control-md);
+  padding: 0 var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  outline: none;
+  background: var(--bg);
+  color: var(--fg);
+  font-family: inherit;
+  font-size: var(--text-sm);
+}
+
+.setting-input:focus,
+.setting-row input:focus {
+  border-color: var(--accent);
+}
+
+/* Label, field and button on one line, and the paragraph that explains them.
+   What the accounts panel, the pane error and the help sheets are laid out in. */
+.setting-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  padding: var(--space-3) var(--space-4);
+}
+
+.setting-row label {
+  flex: none;
+  font-size: var(--text-sm);
+}
+
+.setting-row input {
+  flex: 1;
+  min-width: 0;
+}
+
+.setting-hint {
+  margin: 0;
+  padding: var(--space-1) var(--space-4);
+  color: var(--fg-dim);
+  font-size: var(--text-sm);
+  line-height: 1.5;
+}
+
+/* Prose here names things: a flag, a command, a file. Sized off the sentence
+   around it, since WebKit sizes an unstyled monospace run off its own default. */
+.setting-hint code,
+.setting-what code,
+.setting-note code {
+  padding: 0 4px;
+  border-radius: 3px;
+  background: var(--press-tint);
+  color: var(--fg);
+  font-family: var(--font-mono);
+  font-size: 0.92em;
+  word-break: break-word;
+}

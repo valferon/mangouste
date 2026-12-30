@@ -1,5 +1,6 @@
-import { useCallback, useMemo, useState } from "react";
-import { KEYS, readJson, writeJson } from "./persist";
+import { useCallback, useMemo } from "react";
+import { KEYS } from "./persist";
+import { useSharedMap } from "./sharedMap";
 import type { SessionMeta, SessionStatus } from "./types";
 
 /**
@@ -52,10 +53,6 @@ function isMark(value: unknown): value is Mark {
   );
 }
 
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
 /** Drop the entries that are not marks, keeping the rest. Exported for its test:
     "one corrupt row costs one row" is the property worth pinning. */
 export function cleanMarks(raw: Record<string, unknown>): Record<string, Mark> {
@@ -73,6 +70,27 @@ export function cleanFlags(raw: Record<string, unknown>): Record<string, boolean
     if (typeof flag === "boolean") flags[id] = flag;
   }
   return flags;
+}
+
+/** `stored` with one session's archive or pin set, or cleared. */
+export function applyFlag(
+  stored: Record<string, boolean>,
+  id: string,
+  value: boolean,
+): Record<string, boolean> {
+  const next = { ...stored };
+  if (value) next[id] = true;
+  else delete next[id];
+  return next;
+}
+
+/** `stored` with one session's read state replaced. */
+export function applyMark(
+  stored: Record<string, Mark>,
+  id: string,
+  mark: Mark,
+): Record<string, Mark> {
+  return { ...stored, [id]: mark };
 }
 
 /**
@@ -148,15 +166,16 @@ export interface SessionFlags {
 }
 
 export function useSessionFlags(): SessionFlags {
-  const [marks, setMarks] = useState<Record<string, Mark>>(() =>
-    cleanMarks(readJson<Record<string, unknown>>(SEEN_KEY, {}, isPlainObject)),
-  );
-  const [archived, setArchivedMap] = useState<Record<string, boolean>>(() =>
-    cleanFlags(readJson<Record<string, unknown>>(ARCHIVED_KEY, {}, isPlainObject)),
-  );
-  const [pinned, setPinnedMap] = useState<Record<string, boolean>>(() =>
-    cleanFlags(readJson<Record<string, unknown>>(PINNED_KEY, {}, isPlainObject)),
-  );
+  /*
+   * Every write goes through one of these updaters so the new value is computed
+   * from the map it lands on, another window's changes included. Computing a
+   * mark ahead of its write let a passive markSeen batched in the same tick tie
+   * `unread` with `seenAt` and silently drop a just-clicked "mark unread". A
+   * change that returns null skips both the store write and the re-render.
+   */
+  const [marks, updateMarks] = useSharedMap(SEEN_KEY, cleanMarks);
+  const [archived, updateArchived] = useSharedMap(ARCHIVED_KEY, cleanFlags);
+  const [pinned, updatePinned] = useSharedMap(PINNED_KEY, cleanFlags);
 
   const markOf = useCallback((id: string): Mark => marks[id] ?? EMPTY, [marks]);
 
@@ -189,28 +208,9 @@ export function useSessionFlags(): SessionFlags {
     [isReviewed, isMarkedUnread],
   );
 
-  /**
-   * All mark writes go through one functional updater so the new mark is
-   * computed from the state it lands on. Computing it outside `setMarks` let a
-   * passive markSeen batched in the same tick tie `unread` with `seenAt` and
-   * silently drop a just-clicked "mark unread". Returning null means no change,
-   * which skips both the store write and the re-render.
-   */
-  const update = useCallback(
-    (updater: (current: Record<string, Mark>) => Record<string, Mark> | null) => {
-      setMarks((current) => {
-        const next = updater(current);
-        if (!next) return current;
-        writeJson(SEEN_KEY, next);
-        return next;
-      });
-    },
-    [],
-  );
-
   const markSeen = useCallback(
     (session: SessionMeta, options?: { passive?: boolean }) => {
-      update((current) => {
+      updateMarks((current) => {
         const previous = current[session.id] ?? EMPTY;
         if (options?.passive) {
           // "Its pane is open" is weaker evidence than a deliberate open: it
@@ -229,26 +229,27 @@ export function useSessionFlags(): SessionFlags {
         // to re-mark it, since a resumed chat attaches under a forked id.
         // Records that genuinely postdate the click still re-flag it.
         const w = Math.max(session.lastActivityMs, Date.now());
-        return { ...current, [session.id]: { w, seenAt, unread: 0 } };
+        return applyMark(current, session.id, { w, seenAt, unread: 0 });
       });
     },
-    [update],
+    [updateMarks],
   );
 
   const markUnread = useCallback(
     (id: string) => {
-      update((current) => {
+      updateMarks((current) => {
         const previous = current[id] ?? EMPTY;
         // Strictly above the newest seen clock, so the action you just took wins.
-        return { ...current, [id]: { ...previous, unread: Math.max(Date.now(), previous.seenAt + 1) } };
+        const unread = Math.max(Date.now(), previous.seenAt + 1);
+        return applyMark(current, id, { ...previous, unread });
       });
     },
-    [update],
+    [updateMarks],
   );
 
   const markAllSeen = useCallback(
     (sessions: SessionMeta[]) => {
-      update((current) => {
+      updateMarks((current) => {
         let changed = false;
         const next = { ...current };
         for (const session of sessions) {
@@ -262,49 +263,27 @@ export function useSessionFlags(): SessionFlags {
         return changed ? next : null;
       });
     },
-    [update],
+    [updateMarks],
   );
 
-  const setArchived = useCallback((id: string, value: boolean) => {
-    setArchivedMap((current) => {
-      const next = { ...current };
-      if (value) next[id] = true;
-      else delete next[id];
-      writeJson(ARCHIVED_KEY, next);
-      return next;
-    });
-    // "Stop showing me this" and "always show me this" are contradictory claims,
-    // and a session holding both would read as a bug wherever the two are asked
-    // in a different order. The newer claim wins and the older one is dropped.
-    if (value) {
-      setPinnedMap((current) => {
-        if (!current[id]) return current;
-        const next = { ...current };
-        delete next[id];
-        writeJson(PINNED_KEY, next);
-        return next;
-      });
-    }
-  }, []);
+  const setArchived = useCallback(
+    (id: string, value: boolean) => {
+      updateArchived((current) => applyFlag(current, id, value));
+      // "Stop showing me this" and "always show me this" are contradictory claims,
+      // and a session holding both would read as a bug wherever the two are asked
+      // in a different order. The newer claim wins and the older one is dropped.
+      if (value) updatePinned((current) => (current[id] ? applyFlag(current, id, false) : null));
+    },
+    [updateArchived, updatePinned],
+  );
 
-  const setPinned = useCallback((id: string, value: boolean) => {
-    setPinnedMap((current) => {
-      const next = { ...current };
-      if (value) next[id] = true;
-      else delete next[id];
-      writeJson(PINNED_KEY, next);
-      return next;
-    });
-    if (value) {
-      setArchivedMap((current) => {
-        if (!current[id]) return current;
-        const next = { ...current };
-        delete next[id];
-        writeJson(ARCHIVED_KEY, next);
-        return next;
-      });
-    }
-  }, []);
+  const setPinned = useCallback(
+    (id: string, value: boolean) => {
+      updatePinned((current) => applyFlag(current, id, value));
+      if (value) updateArchived((current) => (current[id] ? applyFlag(current, id, false) : null));
+    },
+    [updateArchived, updatePinned],
+  );
 
   /** Ids of the `CHECKED_SET_SIZE` most recently seen sessions. */
   const recentlyChecked = useMemo(() => {

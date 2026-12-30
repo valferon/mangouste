@@ -36,6 +36,13 @@ const TAIL_RETRY_LINES: usize = 32;
 /// sample stands, which is the same outcome as before the retry existed.
 const TAIL_RETRY_BYTES: u64 = 8 * TAIL_BYTES;
 
+/// Most that may have been appended between two scans for the background tasks
+/// known at the first to be carried to the second. Larger than the retry above
+/// because it is no repeated cost, each byte being read once, and because one
+/// record can pass a megabyte on its own, which at the smaller cap took every
+/// running task off the row with it.
+const CARRY_BYTES: u64 = 64 * TAIL_BYTES;
+
 /// Status thresholds, ported from the session-control-center extension, whose
 /// state machine these mirror. The 90s mtime heuristic this replaces called a
 /// long-running tool "idle" and a killed window "running".
@@ -54,8 +61,9 @@ const TOOL_RUNNING_GRACE_MS: u64 = 30 * 60_000;
 /// A backgrounded command appends nothing to the transcript while it runs, and
 /// its own output file can sit silent for minutes (a linker, a quiet test run),
 /// so a pending task holds the session live for this long past the newer of the
-/// last transcript record and the last byte written to its output. Beyond that
-/// the likelier explanation is a window that died taking its children with it —
+/// last transcript record and the last byte written to its output, or past the
+/// latter alone once the launch has left the sampled tail. Beyond that the
+/// likelier explanation is a window that died taking its children with it —
 /// nothing is ever written to the transcript for that.
 const BACKGROUND_TASK_GRACE_MS: u64 = 30 * 60_000;
 
@@ -134,6 +142,10 @@ struct PendingTask {
     /// The Bash call's own description, falling back to the command line.
     label: Option<String>,
     output_path: String,
+    /// When the launch was recorded, zero when the record does not say.
+    launched_ms: u64,
+    /// Known from an earlier scan: the launch has since left the sampled tail.
+    carried: bool,
 }
 
 /// One backgrounded command still believed to be running.
@@ -265,9 +277,10 @@ struct StatusInputs {
     queue_depth: i64,
     /// Timestamp of the newest record, preferred over mtime for activity.
     ended_at_ms: u64,
-    /// Backgrounded commands launched in the sampled tail with no completion
-    /// notice after them. A turn can end cleanly with one of these still
-    /// running — which is the whole reason they are tracked.
+    /// Backgrounded commands launched in the sampled tail, or carried from an
+    /// earlier scan's, with no completion notice after them. A turn can end
+    /// cleanly with one of these still running — which is the whole reason they
+    /// are tracked.
     background_tasks: Vec<PendingTask>,
 }
 
@@ -275,6 +288,10 @@ struct StatusInputs {
 struct CachedSession {
     mtime: u64,
     size: u64,
+    /// Offset just past the last whole line read, where the next scan picks up
+    /// what was appended since. Not `size`, which can fall inside a line that
+    /// was still being written.
+    read_to: u64,
     meta: SessionMeta,
     inputs: StatusInputs,
 }
@@ -295,6 +312,25 @@ pub struct SessionCache {
     /// parse is stale when the transcript moves, a probe is stale when its TTL
     /// expires. Entries for deleted sessions are dropped alongside the parses.
     probes: Mutex<HashMap<PathBuf, (u64, SidechainProbe)>>,
+    /// When this app last ended each session's CLI, by session id. See
+    /// `forget_background_tasks`.
+    cli_ended: Mutex<HashMap<String, u64>>,
+}
+
+/// Forget the background commands `session_id` has running, because the CLI
+/// that ran them is gone. For whatever kills or respawns one, once it is dead.
+///
+/// They die with it and nothing is ever written to say so, which left the
+/// session reading `active` for as long as the grace lasted. Kept as a time, and
+/// not by emptying the list: a launch still in the sampled tail would be read
+/// straight back in, and one no scan has seen yet would be missed.
+///
+/// Takes a lock of its own, so a kill never waits for a scan to finish.
+pub(crate) fn forget_background_tasks(cache: &SessionCache, session_id: &str) {
+    cache
+        .cli_ended
+        .lock()
+        .insert(session_id.to_string(), now_ms());
 }
 
 pub fn projects_root() -> Option<PathBuf> {
@@ -352,23 +388,56 @@ fn read_head(path: &Path, len: u64) -> std::io::Result<String> {
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
-fn read_tail(path: &Path, len: u64) -> std::io::Result<String> {
+/// The whole lines in the last `len` bytes, and the offset just past the last
+/// line that has its newline, which is where a later read can pick up.
+fn read_tail(path: &Path, len: u64) -> std::io::Result<(String, u64)> {
     let mut file = File::open(path)?;
     let size = file.metadata()?.len();
     let start = size.saturating_sub(len);
     file.seek(SeekFrom::Start(start))?;
     let mut buf = Vec::with_capacity((size - start) as usize);
     file.read_to_end(&mut buf)?;
+    let read_to = start + whole_lines(&buf) as u64;
     let text = String::from_utf8_lossy(&buf).into_owned();
     // A non-zero offset almost certainly lands mid-line; drop that fragment.
-    if start > 0 {
-        match text.find('\n') {
-            Some(i) => Ok(text[i + 1..].to_string()),
-            None => Ok(String::new()),
-        }
+    let text = if start > 0 {
+        text.find('\n')
+            .map_or_else(String::new, |i| text[i + 1..].to_string())
     } else {
-        Ok(text)
+        text
+    };
+    Ok((text, read_to))
+}
+
+/// Length of `bytes` up to and including its last newline.
+fn whole_lines(bytes: &[u8]) -> usize {
+    bytes
+        .iter()
+        .rposition(|&b| b == b'\n')
+        .map_or(0, |newline| newline + 1)
+}
+
+/// Every record appended since a scan that read up to `from`, and where the next
+/// one picks up.
+///
+/// None when the file does not carry on from there, so that nothing known
+/// before still holds: it is shorter, or no line ends at `from` any more, and
+/// was replaced; or more was appended than a scan should read, and a completion
+/// notice may be in the part it skips. A record can be larger than the whole
+/// tail sample, which is why this does not make do with that.
+fn records_since(path: &Path, from: u64) -> Option<(Vec<serde_json::Value>, u64)> {
+    let mut file = File::open(path).ok()?;
+    let size = file.metadata().ok()?.len();
+    if size.checked_sub(from)? > CARRY_BYTES {
+        return None;
     }
+    if from > 0 && read_span(&mut file, from - 1, from).ok()? != b"\n" {
+        return None;
+    }
+    let appended = read_span(&mut file, from, size).ok()?;
+    let whole = whole_lines(&appended);
+    let text = String::from_utf8_lossy(&appended[..whole]);
+    Some((parsed_lines(&text), from + whole as u64))
 }
 
 fn parsed_lines(chunk: &str) -> Vec<serde_json::Value> {
@@ -523,7 +592,7 @@ fn probe_sidechain(transcript: &Path, session_id: &str, now: u64) -> SidechainPr
 /// tail too short to hold a whole record finds nothing and leaves the agent
 /// running, which is what the mtime alone said before.
 fn agent_finished(path: &Path) -> bool {
-    let Ok(tail) = read_tail(path, TAIL_BYTES) else {
+    let Ok((tail, _)) = read_tail(path, TAIL_BYTES) else {
         return false;
     };
     parsed_lines(&tail)
@@ -684,13 +753,30 @@ fn mtime_ms(metadata: std::fs::Metadata) -> Option<u64> {
 /// anything about it since. A file that is gone — a cleared `/tmp`, a reboot —
 /// is proof the task went with it, so it drops out instead of holding a session
 /// live forever.
-fn probe_background(pending: &[PendingTask]) -> Vec<BackgroundTask> {
+///
+/// A carried task also drops out once its output has been quiet for the grace.
+/// `classify` renews the grace with every turn, which for a launch in the tail
+/// ends when the launch leaves it. Nothing ends it for a carried one that died
+/// without a notice, so only its own output counts. It is left out here and not
+/// forgotten: one that writes again is back.
+///
+/// `cli_ended_ms` is when this app last killed the session's CLI: whatever was
+/// launched before that went with it.
+fn probe_background(
+    pending: &[PendingTask],
+    cli_ended_ms: Option<u64>,
+    now: u64,
+) -> Vec<BackgroundTask> {
     pending
         .iter()
+        .filter(|task| cli_ended_ms.is_none_or(|ended| task.launched_ms > ended))
         .filter_map(|task| {
             let mtime = std::fs::metadata(&task.output_path)
                 .ok()
                 .and_then(mtime_ms)?;
+            if task.carried && now.saturating_sub(mtime) > BACKGROUND_TASK_GRACE_MS {
+                return None;
+            }
             Some(BackgroundTask {
                 id: task.id.clone(),
                 label: task.label.clone(),
@@ -900,6 +986,7 @@ fn bash_call(block: &serde_json::Value) -> Option<(String, Option<String>)> {
 fn background_launch(
     block: &serde_json::Value,
     launches: &HashMap<String, Option<String>>,
+    launched_ms: u64,
 ) -> Option<PendingTask> {
     let text = tool_result_text(block)?;
     let rest = BACKGROUND_STARTS.iter().find_map(|start| {
@@ -936,6 +1023,8 @@ fn background_launch(
         id,
         label,
         output_path,
+        launched_ms,
+        carried: false,
     })
 }
 
@@ -962,21 +1051,51 @@ fn task_notification_id(text: &str) -> Option<String> {
 /// whose dequeue is inside the window. It is clamped at zero, which biases
 /// toward "finished" rather than a stuck "active".
 fn status_inputs(tail: &[serde_json::Value]) -> StatusInputs {
-    let mut inputs = StatusInputs::default();
+    fold_status(StatusInputs::default(), tail)
+}
+
+/// The background tasks still open: the ones `sampled` in the tail, behind the
+/// ones known `before` that no record `since` has closed.
+///
+/// Without the second kind a dev server was forgotten 128 KB of conversation
+/// after it was launched, and the session read `finished` with it running.
+fn open_tasks(
+    before: &[PendingTask],
+    since: &[serde_json::Value],
+    sampled: Vec<PendingTask>,
+) -> Vec<PendingTask> {
+    let known = StatusInputs {
+        background_tasks: before.to_vec(),
+        ..StatusInputs::default()
+    };
+    fold_status(known, since)
+        .background_tasks
+        .into_iter()
+        .filter(|task| sampled.iter().all(|seen| seen.id != task.id))
+        .map(|task| PendingTask {
+            carried: true,
+            ..task
+        })
+        .chain(sampled.iter().cloned())
+        .collect()
+}
+
+/// Body of `status_inputs`, over what is already known.
+fn fold_status(mut inputs: StatusInputs, tail: &[serde_json::Value]) -> StatusInputs {
     // Backgrounded Bash calls seen so far, by `tool_use` id, so the marker
     // that answers one can borrow its description.
     let mut launches: HashMap<String, Option<String>> = HashMap::new();
 
     for record in tail {
         let record_type = str_field(record, "type");
+        let recorded_ms = record
+            .get("timestamp")
+            .and_then(|t| t.as_str())
+            .and_then(parse_timestamp_ms);
         // Folded inside each arm rather than up front: a record skipped as
         // synthetic must not move the activity watermark either.
         let note_activity = |inputs: &mut StatusInputs| {
-            if let Some(ms) = record
-                .get("timestamp")
-                .and_then(|t| t.as_str())
-                .and_then(parse_timestamp_ms)
-            {
+            if let Some(ms) = recorded_ms {
                 inputs.ended_at_ms = inputs.ended_at_ms.max(ms);
             }
         };
@@ -1035,7 +1154,9 @@ fn status_inputs(tail: &[serde_json::Value]) -> StatusInputs {
                         .map(|blocks| blocks.as_slice())
                         .unwrap_or_default()
                     {
-                        if let Some(task) = background_launch(block, &launches) {
+                        if let Some(task) =
+                            background_launch(block, &launches, recorded_ms.unwrap_or(0))
+                        {
                             inputs.background_tasks.retain(|seen| seen.id != task.id);
                             inputs.background_tasks.push(task);
                         }
@@ -1289,7 +1410,14 @@ pub(crate) fn now_ms() -> u64 {
 /// `status`, the fan-out lists and the background tasks are left neutral: they
 /// decay with wall-clock time, so `list_sessions` recomputes them on every scan
 /// from a TTL-cached probe, cache hit or miss. Probing here would be thrown away.
-fn read_session(path: &Path, project_dir: &str) -> Option<CachedSession> {
+///
+/// `previous` is the entry this one replaces, for the background tasks launched
+/// further back than the tail reaches.
+fn read_session(
+    path: &Path,
+    project_dir: &str,
+    previous: Option<&CachedSession>,
+) -> Option<CachedSession> {
     let metadata = std::fs::metadata(path).ok()?;
     let size_bytes = metadata.len();
     let modified_ms = metadata
@@ -1301,7 +1429,8 @@ fn read_session(path: &Path, project_dir: &str) -> Option<CachedSession> {
 
     let id = path.file_stem()?.to_string_lossy().to_string();
     let head = parsed_lines(&read_head(path, HEAD_BYTES).ok()?);
-    let mut tail = parsed_lines(&read_tail(path, TAIL_BYTES).ok()?);
+    let (sample, sample_end) = read_tail(path, TAIL_BYTES).ok()?;
+    let mut tail = parsed_lines(&sample);
     // The byte sample keeps only whole lines, so one record longer than
     // TAIL_BYTES leaves nothing behind it and title, prompt, model, count and
     // the activity watermark all come back empty. Retry by line instead — under
@@ -1360,7 +1489,21 @@ fn read_session(path: &Path, project_dir: &str) -> Option<CachedSession> {
 
     let message_count = tail.iter().filter(|v| is_conversational(v)).count();
 
-    let inputs = status_inputs(&tail);
+    let sampled = status_inputs(&tail);
+    let since = previous.and_then(|known| {
+        let (records, end) = records_since(path, known.read_to)?;
+        Some((&known.inputs.background_tasks, records, end))
+    });
+    let (inputs, read_to) = match since {
+        Some((before, records, end)) => (
+            StatusInputs {
+                background_tasks: open_tasks(before, &records, sampled.background_tasks),
+                ..sampled
+            },
+            end,
+        ),
+        None => (sampled, sample_end),
+    };
     // Prefer the newest record's own timestamp over mtime: an editor touching
     // the file, or a flush long after the turn, must not read as activity.
     let last_activity_ms = if inputs.ended_at_ms > 0 {
@@ -1372,6 +1515,7 @@ fn read_session(path: &Path, project_dir: &str) -> Option<CachedSession> {
     Some(CachedSession {
         mtime: modified_ms,
         size: size_bytes,
+        read_to,
         inputs,
         meta: SessionMeta {
             id,
@@ -1457,6 +1601,7 @@ pub fn list_sessions(
     // group has been read, and the helper group below is dropped whole.
     let mut transitions: Vec<crate::alerts::Transition> = Vec::new();
     let asking = sessions_asking_permission(&app);
+    let cli_ended = cache.cli_ended.lock().clone();
 
     for (project_path, dir_name) in project_dirs(&root) {
         let mut sessions = Vec::new();
@@ -1495,7 +1640,7 @@ pub fn list_sessions(
             let previous_status = entries.get(&path).map(|c| c.meta.status);
 
             if !fresh {
-                if let Some(parsed) = read_session(&path, &dir_name) {
+                if let Some(parsed) = read_session(&path, &dir_name, entries.get(&path)) {
                     entries.insert(path.clone(), parsed);
                 }
             }
@@ -1533,7 +1678,11 @@ pub fn list_sessions(
                 let background = if stale {
                     Vec::new()
                 } else {
-                    probe_background(&cached.inputs.background_tasks)
+                    probe_background(
+                        &cached.inputs.background_tasks,
+                        cli_ended.get(&cached.meta.id).copied(),
+                        now,
+                    )
                 };
                 // An open permission prompt is invisible to the transcript, so
                 // it outranks whatever the tail says: a gated tool call reads as
@@ -1639,6 +1788,12 @@ pub fn list_sessions(
     Ok(out)
 }
 
+/// Bytes read per chunk when walking a transcript for whole lines.
+const LINE_WALK_CHUNK: u64 = 64 * 1024;
+
+/// Extra lines beyond the wanted count, absorbing ones `parsed_lines` drops.
+const LINE_WALK_SLACK: usize = 64;
+
 /// Text covering the last `count` lines of a file (plus slack for blank or
 /// malformed ones), found by scanning backwards from EOF in chunks so a
 /// multi-MB transcript is neither read nor parsed in full.
@@ -1646,36 +1801,11 @@ pub fn list_sessions(
 /// `max_bytes` caps the walk for callers whose files may be made of records long
 /// enough that a line count is no bound at all; it then returns whatever whole
 /// lines fell inside the cap, possibly none. `None` walks back as far as it must
-/// to find the lines, which is what a caller asked for exactly `count` entries
-/// needs.
-fn read_last_lines(path: &Path, count: usize, max_bytes: Option<u64>) -> std::io::Result<String> {
-    let size = File::open(path)?.metadata()?.len();
-    Ok(read_lines_before(path, size, count, max_bytes)?.0)
-}
-
-/// Bytes read per chunk when walking a transcript for whole lines.
-const LINE_WALK_CHUNK: u64 = 64 * 1024;
-
-/// Extra lines beyond the wanted count, absorbing ones `parsed_lines` drops.
-const LINE_WALK_SLACK: usize = 64;
-
-/// Text covering the last `count` whole lines that end at or before `end`, found
-/// by scanning backwards in chunks so a multi-MB transcript is neither read nor
-/// parsed in full. The flag is true when the walk reached byte 0 — which is what
-/// tells a caller there is nothing earlier left to load.
-///
-/// `max_bytes` caps the walk for callers whose files may be made of records long
-/// enough that a line count is no bound at all; it then returns whatever whole
-/// lines fell inside the cap, possibly none. `None` walks back as far as it must
 /// to find the lines, which is what a caller asking for exactly `count` entries
 /// needs.
-fn read_lines_before(
-    path: &Path,
-    end: u64,
-    count: usize,
-    max_bytes: Option<u64>,
-) -> std::io::Result<(String, bool)> {
+fn read_last_lines(path: &Path, count: usize, max_bytes: Option<u64>) -> std::io::Result<String> {
     let mut file = File::open(path)?;
+    let end = file.metadata()?.len();
     let wanted = count.saturating_add(LINE_WALK_SLACK);
     // Earliest offset the walk may read from; `None` means the whole file.
     let floor = end.saturating_sub(max_bytes.unwrap_or(u64::MAX));
@@ -1688,93 +1818,169 @@ fn read_lines_before(
 
     while cursor > floor && newlines <= wanted {
         let start = cursor.saturating_sub(LINE_WALK_CHUNK).max(floor);
-        let mut buf = vec![0u8; (cursor - start) as usize];
-        file.seek(SeekFrom::Start(start))?;
-        file.read_exact(&mut buf)?;
+        let buf = read_span(&mut file, start, cursor)?;
         newlines += buf.iter().filter(|&&b| b == b'\n').count();
         chunks.push(buf);
         cursor = start;
     }
 
-    let mut collected: Vec<u8> = Vec::with_capacity((end - cursor) as usize);
-    for chunk in chunks.iter().rev() {
-        collected.extend_from_slice(chunk);
-    }
-    let text = String::from_utf8_lossy(&collected).into_owned();
+    let text = joined_text(&chunks);
     // A chunk boundary almost certainly lands mid-line; drop that fragment.
     if cursor > 0 {
         return Ok(match text.find('\n') {
-            Some(index) => (text[index + 1..].to_string(), false),
-            None => (String::new(), false),
+            Some(index) => text[index + 1..].to_string(),
+            None => String::new(),
         });
     }
-    Ok((text, true))
+    Ok(text)
 }
 
-/// Text covering the first `count` whole lines at or after `start`, and whether
-/// the walk reached the end of the file.
+/// The bytes of `file` from `start` up to `end`.
+fn read_span(file: &mut File, start: u64, end: u64) -> std::io::Result<Vec<u8>> {
+    let mut buf = vec![0u8; (end - start) as usize];
+    file.seek(SeekFrom::Start(start))?;
+    file.read_exact(&mut buf)?;
+    Ok(buf)
+}
+
+/// Pieces of a file read back to front, as one text the right way round.
+fn joined_text(newest_first: &[Vec<u8>]) -> String {
+    let pieces: Vec<&[u8]> = newest_first.iter().rev().map(Vec::as_slice).collect();
+    String::from_utf8_lossy(&pieces.concat()).into_owned()
+}
+
+/// The conversational records among some whole lines, in file order.
+fn conversation_in(text: &str) -> Vec<serde_json::Value> {
+    parsed_lines(text)
+        .into_iter()
+        .filter(is_conversational)
+        .collect()
+}
+
+/// The last `limit` conversational records that end at or before `end`, oldest
+/// first, and whether there is no conversation before them, which is what tells
+/// a caller there is nothing earlier left to load.
 ///
-/// The mirror image of `read_lines_before`, and needed for the same reason: a
+/// Counted in records rather than lines: well over half the lines of a real
+/// transcript are the CLI's own bookkeeping, so a count of lines came back with
+/// a fraction of the turns asked for.
+///
+/// `max_bytes` stops the walk short of the count, for a file of records so large
+/// that the count alone would read most of it. Not before it has found one: a
+/// newest record larger than the ceiling would otherwise read as an empty
+/// session.
+fn conversation_before(
+    path: &Path,
+    end: u64,
+    limit: usize,
+    max_bytes: Option<u64>,
+) -> std::io::Result<(Vec<serde_json::Value>, bool)> {
+    let mut file = File::open(path)?;
+    let ceiling = max_bytes.unwrap_or(u64::MAX);
+    let mut cursor = end;
+    let mut newest_first: Vec<serde_json::Value> = Vec::new();
+    // The line the walk is part-way through, newest piece first. Pieces, and not
+    // one buffer to prepend to, for the reason `read_last_lines` gives.
+    let mut partial: Vec<Vec<u8>> = Vec::new();
+
+    // One record past the limit, which is what says there is something earlier.
+    while cursor > 0 && newest_first.len() <= limit {
+        if end - cursor >= ceiling && !newest_first.is_empty() {
+            break;
+        }
+        let start = cursor.saturating_sub(LINE_WALK_CHUNK);
+        let mut head = read_span(&mut file, start, cursor)?;
+        cursor = start;
+        let Some(newline) = head.iter().position(|&b| b == b'\n') else {
+            partial.push(head);
+            continue;
+        };
+        partial.push(head.split_off(newline + 1));
+        newest_first.extend(conversation_in(&joined_text(&partial)).into_iter().rev());
+        partial = vec![head];
+    }
+    // What is left over at the top of the file is its first line, whole.
+    if cursor == 0 {
+        newest_first.extend(conversation_in(&joined_text(&partial)).into_iter().rev());
+    }
+
+    let at_start = cursor == 0 && newest_first.len() <= limit;
+    newest_first.truncate(limit);
+    newest_first.reverse();
+    Ok((newest_first, at_start))
+}
+
+/// The first `limit` conversational records at or after `start`, and whether
+/// there is no conversation after them.
+///
+/// The mirror image of `conversation_before`, and needed for the same reason: a
 /// window around a search hit is bounded on both sides, and reading forward to
 /// EOF from a match near the top of a 27MB transcript would hand the renderer
 /// the entire session.
-fn read_lines_from(path: &Path, start: u64, count: usize) -> std::io::Result<(String, bool)> {
+fn conversation_from(
+    path: &Path,
+    start: u64,
+    limit: usize,
+) -> std::io::Result<(Vec<serde_json::Value>, bool)> {
     let mut file = File::open(path)?;
-    let size = file.metadata()?.len();
-    if start >= size {
-        return Ok((String::new(), true));
-    }
     file.seek(SeekFrom::Start(start))?;
-    let wanted = count.saturating_add(LINE_WALK_SLACK);
-    let mut collected: Vec<u8> = Vec::new();
+    let mut records: Vec<serde_json::Value> = Vec::new();
+    // The line the walk is part-way through.
+    let mut partial: Vec<u8> = Vec::new();
     let mut buf = vec![0u8; LINE_WALK_CHUNK as usize];
-    let mut newlines = 0usize;
     let mut at_end = false;
 
-    while newlines <= wanted {
+    // One record past the limit, which is what says there is something later.
+    while !at_end && records.len() <= limit {
         let read = file.read(&mut buf)?;
-        if read == 0 {
-            at_end = true;
-            break;
-        }
-        newlines += buf[..read].iter().filter(|&&b| b == b'\n').count();
-        collected.extend_from_slice(&buf[..read]);
+        let chunk = &buf[..read];
+        at_end = read == 0;
+        // At the end of the file the last line is whole with or without its
+        // newline; before that, whatever follows the last one is a fragment.
+        let whole = match chunk.iter().rposition(|&b| b == b'\n') {
+            Some(newline) => newline + 1,
+            None if at_end => 0,
+            None => {
+                partial.extend_from_slice(chunk);
+                continue;
+            }
+        };
+        partial.extend_from_slice(&chunk[..whole]);
+        records.extend(conversation_in(&String::from_utf8_lossy(&partial)));
+        partial = chunk[whole..].to_vec();
     }
 
-    let text = String::from_utf8_lossy(&collected).into_owned();
-    if at_end {
-        return Ok((text, true));
-    }
-    // Stopped mid-file, so the last line in the buffer is a fragment.
-    Ok(match text.rfind('\n') {
-        Some(index) => (text[..=index].to_string(), false),
-        None => (String::new(), false),
-    })
+    let at_end = at_end && records.len() <= limit;
+    records.truncate(limit);
+    Ok((records, at_end))
 }
+
+/// How far back a resume reads for its history. Most sessions reach the turns
+/// they are asked for in half of this; one made of huge records would otherwise
+/// be read, parsed and sent to the pane nearly whole.
+const HISTORY_WALK_BYTES: u64 = 8 * 1024 * 1024;
 
 /// Read one session transcript in full, newest entries last.
 ///
-/// `limit` caps how many conversational entries come back, counted from the end.
+/// `limit` caps how many conversational entries come back, counted from the end,
+/// and then those are all that does: the pane draws nothing else, and the CLI's
+/// bookkeeping was a third of the bytes sent to it.
 #[tauri::command(async)]
 pub fn read_session_transcript(
     file: String,
     limit: Option<usize>,
 ) -> Result<Vec<serde_json::Value>, String> {
     let path = PathBuf::from(&file);
-    let text = match limit {
-        // Only the tail is wanted: read backwards from EOF instead of
-        // slurping and JSON-parsing the whole file. Uncapped: a view asking for
-        // `limit` entries has to get them however long the records are.
-        Some(limit) => read_last_lines(&path, limit, None).map_err(|e| e.to_string())?,
-        None => std::fs::read_to_string(&path).map_err(|e| e.to_string())?,
+    let Some(limit) = limit else {
+        let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+        return Ok(parsed_lines(&text));
     };
-    let mut entries = parsed_lines(&text);
-    if let Some(limit) = limit {
-        if entries.len() > limit {
-            entries.drain(..entries.len() - limit);
-        }
-    }
-    Ok(entries)
+    // Only the tail is wanted: read backwards from EOF instead of slurping and
+    // JSON-parsing the whole file.
+    let size = std::fs::metadata(&path).map_err(|e| e.to_string())?.len();
+    conversation_before(&path, size, limit, Some(HISTORY_WALK_BYTES))
+        .map(|(entries, _)| entries)
+        .map_err(|e| e.to_string())
 }
 
 /// Records hydrated either side of an anchor when the caller does not say.
@@ -1788,9 +1994,11 @@ const WINDOW_RECORDS_MAX: usize = 4_000;
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionWindow {
+    /// Conversational records only, like the tail read above.
     pub entries: Vec<serde_json::Value>,
-    /// Index into `entries` of the record the offset addressed, or `entries.len()`
-    /// when the offset was past the end of the file.
+    /// Index into `entries` of the record the offset addressed, or of the next
+    /// conversational one when that is bookkeeping. `entries.len()` when nothing
+    /// follows, an offset past the end of the file included.
     pub anchor: usize,
     /// Nothing earlier than this window exists — the "load earlier" control has
     /// nothing left to fetch.
@@ -1825,34 +2033,18 @@ pub fn read_session_window(
     let after = after.unwrap_or(WINDOW_RECORDS).min(WINDOW_RECORDS_MAX);
     let anchor_at = offset.min(size);
 
-    let (head_text, walked_to_start) =
-        read_lines_before(&path, anchor_at, before, None).map_err(|e| e.to_string())?;
-    // `after + 1`: the anchor record is the first line of the forward read, so
-    // asking for N after it means N + 1 lines.
-    let (tail_text, walked_to_end) =
-        read_lines_from(&path, anchor_at, after + 1).map_err(|e| e.to_string())?;
-
-    let mut entries = parsed_lines(&head_text);
-    let mut at_start = walked_to_start;
-    // The walk overshoots by `LINE_WALK_SLACK` lines by design; trimming them is
-    // also what decides `at_start`, since anything trimmed is something earlier.
-    if entries.len() > before {
-        entries.drain(..entries.len() - before);
-        at_start = false;
-    }
-    let anchor = entries.len();
-
-    let mut tail = parsed_lines(&tail_text);
-    let mut at_end = walked_to_end;
-    if tail.len() > after + 1 {
-        tail.truncate(after + 1);
-        at_end = false;
-    }
-    entries.append(&mut tail);
+    // No byte ceiling: "load earlier" asks for more records each time, and one
+    // the ceiling had already stopped would load nothing, however often pressed.
+    let (head, at_start) =
+        conversation_before(&path, anchor_at, before, None).map_err(|e| e.to_string())?;
+    // `after + 1`: the anchor record is the first one of the forward read, so
+    // asking for N after it means N + 1 records.
+    let (tail, at_end) =
+        conversation_from(&path, anchor_at, after + 1).map_err(|e| e.to_string())?;
 
     Ok(SessionWindow {
-        entries,
-        anchor,
+        anchor: head.len(),
+        entries: head.into_iter().chain(tail).collect(),
         at_start,
         at_end,
     })
@@ -2392,9 +2584,9 @@ mod search_tests {
         )
         .expect("a window");
         assert!(window.at_end, "the second match is the last line");
-        assert!(!window.at_start, "two records were skipped to reach it");
-        // The attachment record is dropped by `parsed_lines`' callers, not here:
-        // every parseable line comes back, and the anchor indexes into that.
+        assert!(!window.at_start, "a record was skipped to reach it");
+        // The attachment record does not come back, and the anchor indexes into
+        // what does.
         assert_eq!(
             window.entries[window.anchor]["message"]["content"][0]["text"]
                 .as_str()
@@ -2429,6 +2621,101 @@ mod search_tests {
             "the record before it is still shown"
         );
 
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// One line per kind asked for: `u` and `a` are turns, `.` is bookkeeping.
+    /// Each carries its position, so a test can say which ones came back.
+    fn transcript(name: &str, kinds: &str, padding: usize) -> PathBuf {
+        let dir = std::env::temp_dir().join("mangouste-history");
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join(format!("{name}.jsonl"));
+        let lines: String = kinds
+            .chars()
+            .enumerate()
+            .map(|(at, kind)| {
+                let kind = match kind {
+                    'u' => "user",
+                    'a' => "assistant",
+                    _ => "api-request",
+                };
+                let record =
+                    serde_json::json!({"type": kind, "at": at, "pad": "x".repeat(padding)});
+                format!("{record}\n")
+            })
+            .collect();
+        std::fs::write(&path, lines).expect("write transcript");
+        path
+    }
+
+    fn positions(entries: &[serde_json::Value]) -> Vec<u64> {
+        entries.iter().filter_map(|e| e["at"].as_u64()).collect()
+    }
+
+    fn history(path: &Path, limit: usize) -> Vec<u64> {
+        let entries = read_session_transcript(path.to_string_lossy().into_owned(), Some(limit));
+        positions(&entries.expect("a transcript"))
+    }
+
+    #[test]
+    fn the_limit_counts_conversation_not_bookkeeping() {
+        let path = transcript("limit", "ua...a..u....", 0);
+        assert_eq!(history(&path, 3), vec![1, 5, 8]);
+        assert_eq!(history(&path, 50), vec![0, 1, 5, 8], "all there is");
+
+        // Records split across the chunks the walk reads, and longer than one.
+        let long = transcript("limit-long", "u.a.u.a.", LINE_WALK_CHUNK as usize * 2 + 77);
+        assert_eq!(history(&long, 3), vec![2, 4, 6]);
+        assert_eq!(history(&long, 9), vec![0, 2, 4, 6]);
+        std::fs::remove_file(&path).ok();
+        std::fs::remove_file(&long).ok();
+    }
+
+    #[test]
+    fn the_walk_stops_at_the_byte_ceiling() {
+        let path = transcript("ceiling", &"u".repeat(40), LINE_WALK_CHUNK as usize);
+        let size = std::fs::metadata(&path).expect("stat").len();
+        let before = |max_bytes| {
+            let (entries, at_start) =
+                conversation_before(&path, size, 400, Some(max_bytes)).expect("a walk");
+            (positions(&entries), at_start)
+        };
+        let (found, at_start) = before(10 * LINE_WALK_CHUNK);
+        assert!(!at_start);
+        assert!((8..=10).contains(&found.len()), "{found:?}");
+        assert_eq!(found.last(), Some(&39), "the newest are the ones kept");
+
+        // A newest record larger than the whole ceiling still comes back: a
+        // blank log is worse than a slow one.
+        assert_eq!(before(1_000), (vec![39], false));
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn a_window_keeps_its_anchor_after_filtering() {
+        let path = transcript("window", "u.a..u.a.u..a", 0);
+        let text = std::fs::read_to_string(&path).expect("read back");
+        let offset_of = |at: usize| -> u64 {
+            text.lines()
+                .take(at)
+                .map(|line| line.len() as u64 + 1)
+                .sum()
+        };
+        let window = |at: usize, before: usize, after: usize| {
+            let file = path.to_string_lossy().into_owned();
+            read_session_window(file, offset_of(at), Some(before), Some(after)).expect("a window")
+        };
+
+        let on_a_turn = window(5, 1, 2);
+        assert_eq!(positions(&on_a_turn.entries), vec![2, 5, 7, 9]);
+        assert_eq!(on_a_turn.anchor, 1);
+        assert!(!on_a_turn.at_start && !on_a_turn.at_end);
+
+        // Bookkeeping cannot be scrolled to; the turn after it can.
+        let on_bookkeeping = window(6, 9, 9);
+        assert_eq!(positions(&on_bookkeeping.entries), vec![0, 2, 5, 7, 9, 12]);
+        assert_eq!(on_bookkeeping.entries[on_bookkeeping.anchor]["at"], 7);
+        assert!(on_bookkeeping.at_start && on_bookkeeping.at_end);
         std::fs::remove_file(&path).ok();
     }
 }
@@ -2660,6 +2947,228 @@ mod status_tests {
         );
     }
 
+    /// A transcript with one background launch in it, growing under a scan.
+    struct Growing {
+        dir: PathBuf,
+        path: PathBuf,
+        entry: Option<CachedSession>,
+    }
+
+    impl Growing {
+        const SESSION: &'static str = "2f8c1d40-0000-4000-8000-00000000000a";
+
+        /// Launched a minute ago by a turn that then ended, output just written.
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("mangouste-carry-{name}"));
+            std::fs::remove_dir_all(&dir).ok();
+            std::fs::create_dir_all(&dir).expect("temp dir");
+            std::fs::write(dir.join("b1.output"), "listening\n").expect("write output");
+            let path = dir.join(format!("{}.jsonl", Self::SESSION));
+            let output = dir.join("b1.output");
+            let mut growing = Self {
+                dir,
+                path,
+                entry: None,
+            };
+            growing.append(&[
+                serde_json::json!({
+                    "type": "assistant",
+                    "timestamp": format_timestamp_ms(now_ms() - 60_000),
+                    "message": {"stop_reason": "tool_use", "content": [{
+                        "type": "tool_use", "id": "toolu_1", "name": "Bash",
+                        "input": {"command": "npm run dev", "description": "Dev server"},
+                    }]},
+                }),
+                serde_json::json!({
+                    "type": "user",
+                    "timestamp": format_timestamp_ms(now_ms() - 60_000),
+                    "message": {"content": [{
+                        "type": "tool_result", "tool_use_id": "toolu_1",
+                        "content": format!(
+                            "Command running in background with ID: b1. Output is being \
+                             written to: {}. You will be notified when it completes.",
+                            output.display()
+                        ),
+                    }]},
+                }),
+                Self::turn(0),
+            ]);
+            growing.scan();
+            growing
+        }
+
+        /// A turn that ended cleanly, with `bytes` of text in it.
+        fn turn(bytes: usize) -> serde_json::Value {
+            serde_json::json!({
+                "type": "assistant",
+                "timestamp": format_timestamp_ms(now_ms()),
+                "message": {"stop_reason": "end_turn", "content": [
+                    {"type": "text", "text": "x".repeat(bytes)}
+                ]},
+            })
+        }
+
+        fn append(&mut self, records: &[serde_json::Value]) {
+            let lines: String = records.iter().map(|r| format!("{r}\n")).collect();
+            self.append_raw(&lines);
+        }
+
+        fn append_raw(&mut self, text: &str) {
+            use std::io::Write;
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&self.path)
+                .and_then(|mut file| file.write_all(text.as_bytes()))
+                .expect("append");
+        }
+
+        /// Enough conversation to push everything before it out of the tail.
+        fn talk(&mut self) {
+            self.append(&vec![Self::turn(20 * 1024); 10]);
+        }
+
+        fn scan(&mut self) {
+            self.entry = read_session(&self.path, "-repo", self.entry.as_ref());
+        }
+
+        fn inputs(&self) -> &StatusInputs {
+            &self.entry.as_ref().expect("parsed").inputs
+        }
+
+        fn tasks(&self) -> Vec<&str> {
+            let tasks = self.inputs().background_tasks.iter();
+            tasks.map(|task| task.id.as_str()).collect()
+        }
+
+        /// What the rail would say `later` milliseconds from now.
+        fn status_in(&self, later: u64, killed_at: Option<u64>) -> (&'static str, usize) {
+            let inputs = self.inputs();
+            let now = now_ms() + later;
+            let tasks = probe_background(&inputs.background_tasks, killed_at, now);
+            // The conversation goes on; only the command may have gone quiet.
+            (classify(inputs, now, 0, &tasks, now), tasks.len())
+        }
+    }
+
+    impl Drop for Growing {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.dir).ok();
+        }
+    }
+
+    #[test]
+    fn a_background_task_survives_leaving_the_tail() {
+        let mut session = Growing::new("survives");
+        assert_eq!(session.status_in(0, None), ("active", 1));
+        for _ in 0..3 {
+            session.talk();
+            session.scan();
+            assert_eq!(session.tasks(), ["b1"]);
+            assert_eq!(session.status_in(0, None), ("active", 1));
+        }
+        let task = &session.inputs().background_tasks[0];
+        assert_eq!(task.label.as_deref(), Some("Dev server"));
+        // Read cold, the tail is all there is to go on.
+        session.entry = None;
+        session.scan();
+        assert!(session.tasks().is_empty());
+    }
+
+    #[test]
+    fn a_notice_closes_a_carried_task() {
+        let notice = serde_json::json!({
+            "type": "queue-operation", "operation": "enqueue",
+            "content": "<task-notification>\n<task-id>b1</task-id>\n</task-notification>",
+        });
+        let mut session = Growing::new("closes");
+        session.talk();
+        session.scan();
+        assert_eq!(session.tasks(), ["b1"]);
+        session.append(std::slice::from_ref(&notice));
+        session.scan();
+        assert!(session.tasks().is_empty());
+
+        // One scan can be more than a tail behind, with the notice in between.
+        let mut session = Growing::new("closes-in-a-gap");
+        session.append(std::slice::from_ref(&notice));
+        session.talk();
+        session.scan();
+        assert!(session.tasks().is_empty());
+
+        // And a scan can land halfway through the notice being written.
+        let mut session = Growing::new("closes-when-torn");
+        session.talk();
+        let line = format!("{notice}\n");
+        session.append_raw(&line[..40]);
+        session.scan();
+        assert_eq!(session.tasks(), ["b1"]);
+        session.append_raw(&line[40..]);
+        session.talk();
+        session.scan();
+        assert!(session.tasks().is_empty());
+    }
+
+    /// Nothing is written for a command that died with its window, so a carried
+    /// one is believed for as long as its output says so, however lively the
+    /// conversation: measured from that, it would never lapse.
+    #[test]
+    fn a_carried_task_with_a_quiet_output_file_lapses() {
+        let mut session = Growing::new("lapses");
+        session.talk();
+        session.scan();
+        assert_eq!(
+            session.status_in(BACKGROUND_TASK_GRACE_MS - 60_000, None),
+            ("active", 1)
+        );
+        assert_eq!(
+            session.status_in(BACKGROUND_TASK_GRACE_MS + 60_000, None),
+            ("finished", 0)
+        );
+    }
+
+    #[test]
+    fn a_shrunk_file_carries_nothing() {
+        let mut session = Growing::new("shrunk");
+        session.talk();
+        session.scan();
+        assert_eq!(session.tasks(), ["b1"]);
+        std::fs::write(&session.path, format!("{}\n", Growing::turn(10))).expect("rewrite");
+        session.scan();
+        assert!(session.tasks().is_empty());
+    }
+
+    /// A rewrite that ends up longer is not an append either.
+    #[test]
+    fn a_replaced_file_carries_nothing() {
+        let mut session = Growing::new("replaced");
+        session.talk();
+        session.scan();
+        let longer = format!("{}\n", Growing::turn(300 * 1024));
+        std::fs::write(&session.path, longer).expect("rewrite");
+        session.scan();
+        assert!(session.tasks().is_empty());
+    }
+
+    /// Whether or not the launch is still in the tail: that would read it back.
+    #[test]
+    fn a_killed_cli_takes_its_background_tasks_with_it() {
+        let cache = SessionCache::default();
+        assert_eq!(cache.cli_ended.lock().get(Growing::SESSION), None);
+        forget_background_tasks(&cache, Growing::SESSION);
+        let killed_at = cache.cli_ended.lock().get(Growing::SESSION).copied();
+        assert!(killed_at.is_some());
+
+        let mut session = Growing::new("killed");
+        assert_eq!(session.status_in(0, killed_at), ("finished", 0));
+        session.talk();
+        session.scan();
+        assert_eq!(session.status_in(0, killed_at), ("finished", 0));
+        // One started since, by the CLI that took over, is its own story.
+        let earlier = Some(now_ms() - 120_000);
+        assert_eq!(session.status_in(0, earlier), ("active", 1));
+    }
+
     #[test]
     fn a_foreground_bash_call_is_not_a_task() {
         let tail = vec![
@@ -2824,14 +3333,14 @@ mod status_tests {
 
         // Mid-turn, so the rail would call this active for the whole tool grace
         // even though the process is gone.
-        let before = read_session(&path, "-home-val-repo").expect("parsed");
+        let before = read_session(&path, "-home-val-repo", None).expect("parsed");
         assert_eq!(status(&before.inputs, 1_000), "active");
 
         assert!(append_interrupt_marker(
             &path,
             "2f8c1d40-0000-4000-8000-000000000001"
         ));
-        let after = read_session(&path, "-home-val-repo").expect("parsed");
+        let after = read_session(&path, "-home-val-repo", None).expect("parsed");
         assert!(after.inputs.interrupted);
         assert_eq!(status(&after.inputs, 1_000), "interrupted");
 

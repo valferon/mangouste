@@ -25,7 +25,7 @@ interface DashboardProps {
   onSelectRepo: (cwd: string) => void;
 }
 
-/** Refreshes coalesce: a streaming turn fires the watcher every 1.5s. */
+/** Refreshes coalesce: a streaming turn fires the watcher every 750 ms. */
 const REFRESH_THROTTLE_MS = 20_000;
 
 type Metric = "cost" | "tokens";
@@ -183,10 +183,10 @@ function DayChart({ days, metric, range }: { days: DayStat[]; metric: Metric; ra
               data-empty={amount === 0 || undefined}
               title={
                 slot.stat
-                  ? `${slot.day} — ${usd(slot.stat.tokens.costUsd)}, ${compact(
+                  ? `${slot.day}: ${usd(slot.stat.tokens.costUsd)}, ${compact(
                       slot.stat.tokens.total,
                     )} tokens, ${slot.stat.tokens.turns} turns`
-                  : `${slot.day} — nothing`
+                  : `${slot.day}: nothing`
               }
             >
               <span className="chart-bar" style={{ height: `${Math.max(height, amount > 0 ? 2 : 0)}%` }} />
@@ -235,7 +235,7 @@ function McpTable({ rows, unused }: { rows: McpStat[]; unused: string[] }) {
               title={
                 row.configured
                   ? "Listed in ~/.claude.json"
-                  : "Not in ~/.claude.json — a removed server, or a claude.ai connector, which is configured elsewhere"
+                  : "Not in ~/.claude.json: a removed server, or a claude.ai connector, which is configured elsewhere"
               }
             >
               {row.configured ? "configured" : "—"}
@@ -322,7 +322,7 @@ export const Dashboard = memo(function Dashboard({
   useEffect(() => {
     void refresh();
     // The scan is incremental, but a re-render of every table is not: a
-    // streaming turn fires this watcher every 1.5s, so it is throttled hard.
+    // streaming turn fires this watcher every 750 ms, so it is throttled hard.
     const unlisten = onSessionsChanged(() => {
       if (Date.now() - lastRefresh.current < REFRESH_THROTTLE_MS) return;
       void refresh();
@@ -550,7 +550,7 @@ export const Dashboard = memo(function Dashboard({
             hero
             label="Estimated API cost"
             value={usd(totals.costUsd)}
-            note="at list prices — a subscription bills flat"
+            note="at list prices"
           />
           <Tile
             label="Tokens"
@@ -589,7 +589,7 @@ export const Dashboard = memo(function Dashboard({
                   data-active={metric === option}
                   onClick={() => setMetric(option)}
                 >
-                  {option}
+                  {option === "cost" ? "Cost" : "Tokens"}
                 </button>
               ))}
             </div>
@@ -617,7 +617,7 @@ export const Dashboard = memo(function Dashboard({
             <span className="section-title">Repos</span>
             {repoFilter && (
               <button className="toggle-button" onClick={() => setRepoFilter(null)}>
-                clear filter
+                Clear filter
               </button>
             )}
           </div>
@@ -686,7 +686,7 @@ export const Dashboard = memo(function Dashboard({
                 <div
                   key={model.model}
                   className="dash-row"
-                  title={`${model.model} — ${compact(model.tokens.turns)} turns, ${compact(
+                  title={`${model.model}: ${compact(model.tokens.turns)} turns, ${compact(
                     model.tokens.output,
                   )} output tokens`}
                 >
@@ -782,9 +782,9 @@ export const Dashboard = memo(function Dashboard({
               <span className="cell-name dim">repo</span>
               <span className="cell-num">cost</span>
               <span className="cell-num">tokens</span>
-              <span className="cell-num">turns</span>
-              <span className="cell-num">tools</span>
-              <span className="cell-num">agents</span>
+              <span className="cell-num" data-minor>turns</span>
+              <span className="cell-num" data-minor>tools</span>
+              <span className="cell-num" data-minor>agents</span>
               <span className="cell-num">model</span>
               <span className="cell-num">last</span>
             </div>
@@ -827,12 +827,12 @@ export const Dashboard = memo(function Dashboard({
                   </span>
                   <span className="cell-num">{usd(row.tokens.costUsd)}</span>
                   <span className="cell-num">{compact(row.tokens.total)}</span>
-                  <span className="cell-num">{compact(row.tokens.turns)}</span>
-                  <span className="cell-num">
+                  <span className="cell-num" data-minor>{compact(row.tokens.turns)}</span>
+                  <span className="cell-num" data-minor>
                     {row.toolCalls}
                     {row.mcpCalls > 0 && <span className="cell-sub"> {row.mcpCalls} mcp</span>}
                   </span>
-                  <span className="cell-num">
+                  <span className="cell-num" data-minor>
                     {row.agentFiles > 0 ? (
                       <>
                         {row.agentFiles}
@@ -853,7 +853,7 @@ export const Dashboard = memo(function Dashboard({
               className="toggle-button"
               onClick={() => setSessionLimit((limit) => limit + 100)}
             >
-              show {Math.min(100, sessionRows.length - sessionLimit)} more of{" "}
+              Show {Math.min(100, sessionRows.length - sessionLimit)} more of{" "}
               {sessionRows.length}
             </button>
           )}

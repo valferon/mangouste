@@ -16,7 +16,7 @@
 :root {
   --bg: #1e1e1e;
   --bg-elevated: #252526;
-  --bg-panel: #171717;
+  --bg-panel: #252526;
   --bg-hover: #303030;
   --bg-active: #4b4b4b;
   --border: #424242;
@@ -26,10 +26,10 @@
   --accent: #0078d4;
   --accent-fg: #ffffff;
   --green: #0dbc79;
-  --amber: #e5e510;
+  --amber: #cca700;
   --red: #cd3131;
   --purple: #bc3fbc;
-  --orange: #d88222;
+  --orange: #cd661b;
   --blue: #2472c8;
   --cyan: #11a8cd;
   --chip-bg: #20364e;
@@ -71,7 +71,7 @@
   :root:not([data-theme]) {
     --bg: #ffffff;
     --bg-elevated: #ffffff;
-    --bg-panel: #ffffff;
+    --bg-panel: #f3f3f3;
     --bg-hover: #e8e8e8;
     --bg-active: #cccccc;
     --border: #d6d6d6;
@@ -81,10 +81,10 @@
     --accent: #0078d4;
     --accent-fg: #ffffff;
     --green: #00a900;
-    --amber: #949800;
+    --amber: #bf8803;
     --red: #cd3131;
     --purple: #bc05bc;
-    --orange: #b35f1b;
+    --orange: #c7581c;
     --blue: #0451a5;
     --cyan: #0598bc;
     --chip-bg: #b9cee6;
@@ -125,7 +125,7 @@
 :root[data-theme="dark-plus"] {
   --bg: #1e1e1e;
   --bg-elevated: #252526;
-  --bg-panel: #171717;
+  --bg-panel: #252526;
   --bg-hover: #303030;
   --bg-active: #4b4b4b;
   --border: #424242;
@@ -135,10 +135,10 @@
   --accent: #0078d4;
   --accent-fg: #ffffff;
   --green: #0dbc79;
-  --amber: #e5e510;
+  --amber: #cca700;
   --red: #cd3131;
   --purple: #bc3fbc;
-  --orange: #d88222;
+  --orange: #cd661b;
   --blue: #2472c8;
   --cyan: #11a8cd;
   --chip-bg: #20364e;
@@ -188,10 +188,10 @@
   --accent: #0078d4;
   --accent-fg: #ffffff;
   --green: #0dbc79;
-  --amber: #e5e510;
+  --amber: #cca700;
   --red: #cd3131;
   --purple: #bc3fbc;
-  --orange: #d88222;
+  --orange: #cd661b;
   --blue: #2472c8;
   --cyan: #11a8cd;
   --chip-bg: #20364e;
@@ -337,7 +337,7 @@
 :root[data-theme="monokai-plusplus"] {
   --bg: #1c1c1c;
   --bg-elevated: #252526;
-  --bg-panel: #151515;
+  --bg-panel: #252526;
   --bg-hover: #2e2e2e;
   --bg-active: #59201b;
   --border: #404040;
@@ -347,10 +347,10 @@
   --accent: #0078d4;
   --accent-fg: #ffffff;
   --green: #0dbc79;
-  --amber: #e5e510;
+  --amber: #cca700;
   --red: #cd3131;
   --purple: #bc3fbc;
-  --orange: #d88222;
+  --orange: #cd661b;
   --blue: #2472c8;
   --cyan: #11a8cd;
   --chip-bg: #1e344c;
@@ -612,10 +612,10 @@
   --accent: #6e583b;
   --accent-fg: #ffffff;
   --green: #0dbc79;
-  --amber: #e5e510;
+  --amber: #cca700;
   --red: #cd3131;
   --purple: #bc3fbc;
-  --orange: #d88222;
+  --orange: #cd661b;
   --blue: #2472c8;
   --cyan: #11a8cd;
   --chip-bg: #233343;
@@ -665,10 +665,10 @@
   --accent: #883333;
   --accent-fg: #ffffff;
   --green: #0dbc79;
-  --amber: #e5e510;
+  --amber: #cca700;
   --red: #cd3131;
   --purple: #bc3fbc;
-  --orange: #d88222;
+  --orange: #cd661b;
   --blue: #2472c8;
   --cyan: #11a8cd;
   --chip-bg: #332038;
@@ -771,10 +771,10 @@
   --accent: #0078d4;
   --accent-fg: #ffffff;
   --green: #0dbc79;
-  --amber: #e5e510;
+  --amber: #cca700;
   --red: #cd3131;
   --purple: #bc3fbc;
-  --orange: #d88222;
+  --orange: #cd661b;
   --blue: #2472c8;
   --cyan: #11a8cd;
   --chip-bg: #0a2038;
@@ -814,7 +814,7 @@
 :root[data-theme="light-plus"] {
   --bg: #ffffff;
   --bg-elevated: #ffffff;
-  --bg-panel: #ffffff;
+  --bg-panel: #f3f3f3;
   --bg-hover: #e8e8e8;
   --bg-active: #cccccc;
   --border: #d6d6d6;
@@ -824,10 +824,10 @@
   --accent: #0078d4;
   --accent-fg: #ffffff;
   --green: #00a900;
-  --amber: #949800;
+  --amber: #bf8803;
   --red: #cd3131;
   --purple: #bc05bc;
-  --orange: #b35f1b;
+  --orange: #c7581c;
   --blue: #0451a5;
   --cyan: #0598bc;
   --chip-bg: #b9cee6;
@@ -877,10 +877,10 @@
   --accent: #005fb8;
   --accent-fg: #ffffff;
   --green: #00a900;
-  --amber: #949800;
+  --amber: #bf8803;
   --red: #cd3131;
   --purple: #bc05bc;
-  --orange: #b35f1b;
+  --orange: #c7581c;
   --blue: #0451a5;
   --cyan: #0598bc;
   --chip-bg: #b9cee6;
@@ -983,10 +983,10 @@
   --accent: #705697;
   --accent-fg: #ffffff;
   --green: #00a000;
-  --amber: #8d9000;
+  --amber: #765500;
   --red: #cd3131;
   --purple: #bc05bc;
-  --orange: #b05c1b;
+  --orange: #a6411b;
   --blue: #0451a5;
   --cyan: #0598bc;
   --chip-bg: #b2c7df;
@@ -1142,10 +1142,10 @@
   --accent: #0078d4;
   --accent-fg: #ffffff;
   --green: #00a900;
-  --amber: #949800;
+  --amber: #bf8803;
   --red: #cd3131;
   --purple: #bc05bc;
-  --orange: #b35f1b;
+  --orange: #c7581c;
   --blue: #0451a5;
   --cyan: #0598bc;
   --chip-bg: #b9cee6;

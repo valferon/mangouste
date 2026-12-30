@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { RETIRE_AFTER_MS, retirableTabs, sessionsById, type RetireSnapshot } from "./tabRetire";
+import {
+  GRACE_MS,
+  RETIRE_AFTER_MS,
+  retirableTabs,
+  sessionsById,
+  type RetireSnapshot,
+} from "./tabRetire";
 import type { ProjectGroup, SessionMeta, SessionStatus } from "./types";
 import type { Tab } from "./tabs";
 
@@ -8,6 +14,8 @@ const HOUR = 60 * 60 * 1000;
 
 /** Neither flag set, which is the state of almost every session. */
 const none = () => false;
+/** Every session read, which is what a tab you have finished with looks like. */
+const all = () => true;
 /** The overlay predicate for exactly one flagged session. */
 const only =
   (flagged: string) =>
@@ -53,6 +61,7 @@ function one(overrides: Partial<RetireSnapshot> = {}): RetireSnapshot {
     activeTab: "",
     isPinned: none,
     isArchived: none,
+    isSeen: all,
     now: NOW,
     ...overrides,
   };
@@ -72,6 +81,7 @@ function snapshot(overrides: Partial<RetireSnapshot> = {}): RetireSnapshot {
     activeTab: "t-front",
     isPinned: none,
     isArchived: none,
+    isSeen: all,
     now: NOW,
     ...overrides,
   };
@@ -116,7 +126,7 @@ describe("retirableTabs", () => {
     expect(retirableTabs(snapshot({ isPinned: only("s-old") }))).toEqual([]);
   });
 
-  it.each<SessionStatus>(["active", "awaiting", "pendingReview"])(
+  it.each<SessionStatus>(["active", "awaiting"])(
     "keeps a %s session even when its watermark is old",
     (status) => {
       const sessions = sessionsById(groupOf(session("s", 72 * HOUR, status)));
@@ -131,6 +141,62 @@ describe("retirableTabs", () => {
       expect(retirableTabs(one({ sessions }))).toEqual(["t"]);
     },
   );
+
+  /**
+   * The scan never says `pendingReview`: a session that finished two days ago
+   * comes back as plain `idle`, read or not. Only the overlay knows which, and
+   * going by the raw status closed the tab that was holding the reminder.
+   */
+  it("keeps a session you have not read, however it scans", () => {
+    expect(retirableTabs(one({ isSeen: none }))).toEqual([]);
+    expect(retirableTabs(one({ isSeen: all }))).toEqual(["t"]);
+  });
+
+  /**
+   * A resumed session scans as old until `claude` writes its first new record,
+   * so the sweep killed the process between the prompt being handed over and
+   * the turn starting.
+   */
+  describe("grace", () => {
+    const at = (ago: number) => new Map([["t", NOW - ago]]);
+
+    it("keeps a stale session handed a turn a moment ago", () => {
+      expect(retirableTabs(one({ handedAt: at(1000) }))).toEqual([]);
+    });
+
+    it("keeps an archived one too", () => {
+      expect(retirableTabs(one({ handedAt: at(1000), isArchived: only("s") }))).toEqual([]);
+    });
+
+    it("stops holding an archived one once the turn is in the transcript", () => {
+      // Handed over a minute ago, answered since: archiving it now is about a
+      // session that is done, and closes the tab on the spot as it always has.
+      const sessions = sessionsById(groupOf(session("s", 30_000)));
+      expect(
+        retirableTabs(one({ sessions, handedAt: at(60_000), isArchived: only("s") })),
+      ).toEqual(["t"]);
+    });
+
+    it("keeps a stale session you were just looking at", () => {
+      expect(retirableTabs(one({ leftAt: at(1000) }))).toEqual([]);
+    });
+
+    it("still closes a tab you archive right after leaving it", () => {
+      expect(retirableTabs(one({ leftAt: at(1000), isArchived: only("s") }))).toEqual(["t"]);
+    });
+
+    it("expires", () => {
+      expect(retirableTabs(one({ handedAt: at(GRACE_MS) }))).toEqual([]);
+      expect(retirableTabs(one({ handedAt: at(GRACE_MS + 1) }))).toEqual(["t"]);
+      expect(retirableTabs(one({ leftAt: at(GRACE_MS + 1) }))).toEqual(["t"]);
+    });
+  });
+
+  it("keeps a tab with something typed in its composer", () => {
+    expect(retirableTabs(one({ hasDraft: only("t") }))).toEqual([]);
+    expect(retirableTabs(one({ hasDraft: only("t"), isArchived: only("s") }))).toEqual([]);
+    expect(retirableTabs(one({ hasDraft: only("other") }))).toEqual(["t"]);
+  });
 
   it("leaves an unstarted 'New session' tab alone", () => {
     expect(retirableTabs(one({ tabs: [chat("t", null)] }))).toEqual([]);
@@ -164,6 +230,13 @@ describe("retirableTabs", () => {
       expect(retirableTabs(one({ sessions, isArchived: only("s") }))).toEqual(["t"]);
     });
 
+    it("does not wait to be read: archiving is the answer to unread", () => {
+      const sessions = sessionsById(groupOf(session("s", 1 * HOUR)));
+      expect(
+        retirableTabs(one({ sessions, isArchived: only("s"), isSeen: none })),
+      ).toEqual(["t"]);
+    });
+
     it("still leaves the tab in front alone", () => {
       const sessions = sessionsById(groupOf(session("s", 1 * HOUR)));
       expect(retirableTabs(one({ sessions, activeTab: "t", isArchived: only("s") }))).toEqual([]);
@@ -176,7 +249,7 @@ describe("retirableTabs", () => {
       ).toEqual([]);
     });
 
-    it.each<SessionStatus>(["active", "awaiting", "pendingReview"])(
+    it.each<SessionStatus>(["active", "awaiting"])(
       "waits for a %s turn to settle before retiring an archived session",
       (status) => {
         const sessions = sessionsById(groupOf(session("s", 1 * HOUR, status)));

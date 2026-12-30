@@ -213,7 +213,7 @@ function ModelPanel({
       {error && <div className="cp-error">{error}</div>}
       {applied && (
         <div className="cp-note">
-          now running as <strong>{applied}</strong> — takes effect on the next turn
+          now running as <strong>{applied}</strong>, from the next turn
         </div>
       )}
       <Gate state={state}>
@@ -497,8 +497,8 @@ function PermissionsPanel({
     <Frame command="permissions">
       {error && <div className="cp-error">{error}</div>}
       <div className="cp-note">
-        Unlike the composer&apos;s mode switch, this applies to the running process straight away —
-        no restart, no lost transcript.
+        Unlike the composer&apos;s mode switch, this applies to the running process straight away, with
+        no restart and no lost transcript.
       </div>
       <div className="cp-list">
         {MODES.map((mode) => (
@@ -589,7 +589,7 @@ function HelpPanel({ catalog }: { catalog: InitializeResult | null }) {
   return (
     <Frame command="help">
       <div className="cp-note">
-        Handled by mangouste — these are the CLI panels a headless session cannot open.
+        Handled by mangouste. These are the CLI panels a headless session cannot open.
       </div>
       <div className="cp-list">
         {native.map((entry) => (
@@ -602,7 +602,7 @@ function HelpPanel({ catalog }: { catalog: InitializeResult | null }) {
         ))}
       </div>
       <div className="cp-note">
-        Sent to the CLI — {cli.length} commands, skills and plugin prompts.
+        Sent to the CLI: {cli.length} commands, skills and plugin prompts.
       </div>
       <div className="cp-list">
         {cli.map((entry) => (
@@ -625,8 +625,8 @@ function ConfigPanel({ chatId }: { chatId: string }) {
   return (
     <Frame command="config" onReload={reload}>
       <div className="cp-note">
-        Effective settings, merged across policy, user, project, local and flag sources. Read-only —
-        edit the files themselves.
+        Effective settings, merged across policy, user, project, local and flag sources. Read-only: to
+        change one, edit the file itself.
       </div>
       <Gate state={state}>
         {(data) => (
@@ -696,7 +696,7 @@ function RemoteControlPanel() {
     <Frame command="remote-control">
       <div className="cp-note">
         Remote control is not reachable from this chat. It is a bridge inside the interactive REPL
-        that lets claude.ai drive a terminal session — a <code>--print</code> process, which is what
+        that lets claude.ai drive a terminal session. A <code>--print</code> process, which is what
         every mangouste chat is, never starts one.
       </div>
       <div className="cp-note">

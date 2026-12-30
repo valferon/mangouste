@@ -1,0 +1,111 @@
+/* ---------- palette ----------
+   The box behind Ctrl+P, Ctrl+Shift+P and Ctrl+G. */
+
+.palette {
+  display: flex;
+  flex-direction: column;
+  max-height: 64vh;
+  border-radius: var(--radius-lg);
+  background: var(--surface-raised);
+  box-shadow: var(--shadow-sheet);
+}
+
+.palette > input {
+  flex: none;
+  padding: 11px var(--space-4);
+  border-bottom-color: var(--border-subtle);
+  background: transparent;
+}
+
+.palette-list {
+  flex: 1;
+  min-height: 0;
+  padding: var(--space-1);
+  overflow-y: auto;
+}
+
+.palette-section {
+  padding: var(--space-2) var(--space-3) 3px;
+  color: var(--fg-dim);
+  font-size: var(--text-xs);
+}
+
+.palette-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  height: 28px;
+  padding: 0 var(--space-3);
+  border-radius: var(--radius-sm);
+  color: var(--fg);
+  cursor: pointer;
+  font-size: var(--text-md);
+}
+
+.palette-row[data-cursor="true"] {
+  background: var(--accent-tint);
+}
+
+.palette-label {
+  flex: 0 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.palette-row b {
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.palette-detail {
+  flex: 1 1 0;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--fg-dim);
+  font-size: var(--text-xs);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.palette-path {
+  direction: rtl;
+  text-align: left;
+}
+
+.palette-meta {
+  flex: none;
+  color: var(--fg-dim);
+  font-size: var(--text-xs);
+}
+
+.palette-chord {
+  flex: none;
+  padding: 1px 5px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  color: var(--fg-dim);
+  font-family: var(--font-ui);
+  font-size: var(--text-2xs);
+}
+
+.palette-new-window {
+  flex: none;
+  padding: 0 var(--space-1);
+  border: none;
+  border-radius: var(--radius-sm);
+  background: none;
+  color: var(--fg-dim);
+  cursor: pointer;
+  line-height: 18px;
+  visibility: hidden;
+}
+
+.palette-row[data-cursor="true"] .palette-new-window {
+  visibility: visible;
+}
+
+.palette-new-window:hover {
+  background: var(--hover-tint);
+  color: var(--fg);
+}

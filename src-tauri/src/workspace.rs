@@ -197,6 +197,38 @@ pub fn search_files(
     find_files(&root, &query, limit, current)
 }
 
+/// Most files [`list_files`] hands over. Past this the palette is matching a
+/// list nobody could narrow by typing, and the reply is megabytes.
+const MAX_LISTED_FILES: usize = 60_000;
+
+/// Every file git would track or offer to, relative to `root`, for the palette.
+///
+/// The whole list rather than a search per keystroke: matching runs in the
+/// window on what is already there, so results keep up with typing. Dotfiles are
+/// in it, since `.github/` and `.env.example` are things people open; `.git` is
+/// not.
+#[tauri::command(async)]
+pub fn list_files(root: String) -> Result<Vec<String>, String> {
+    let root_path = PathBuf::from(&root);
+    if !root_path.is_dir() {
+        return Err(format!("not a directory: {root}"));
+    }
+    Ok(WalkBuilder::new(&root_path)
+        .hidden(false)
+        .git_ignore(true)
+        .follow_links(false)
+        .filter_entry(|entry| entry.file_name() != ".git")
+        .build()
+        .flatten()
+        .filter(|entry| entry.file_type().is_some_and(|kind| !kind.is_dir()))
+        .filter_map(|entry| {
+            let relative = entry.path().strip_prefix(&root_path).ok()?;
+            Some(relative.to_string_lossy().into_owned())
+        })
+        .take(MAX_LISTED_FILES)
+        .collect())
+}
+
 /// How a hit ranks: a match in the file name before one only in the folders
 /// above it, then shorter paths, then by path so equal ranks come back in a
 /// stable order. Lower is better.
@@ -352,6 +384,22 @@ pub fn read_text_file_meta(path: String, max_bytes: Option<u64>) -> Result<FileT
     read_text(Path::new(&path), max_bytes)
 }
 
+/// `read_text_file_meta`, for an editor that already holds the file.
+///
+/// `None` when the file still has the mtime the caller read it at. An editor
+/// beside a session asks every second or so whether claude has written the file,
+/// and nearly every answer is no: that costs a stat here, where it used to cost
+/// the whole file read, encoded and carried across the bridge to be thrown away.
+#[tauri::command(async)]
+pub fn read_text_file_since(path: String, known_ms: u64) -> Result<Option<FileText>, String> {
+    let path = Path::new(&path);
+    let metadata = std::fs::metadata(path).map_err(|e| e.to_string())?;
+    if modified_ms(&metadata) == known_ms {
+        return Ok(None);
+    }
+    read_text(path, None).map(Some)
+}
+
 /// Largest file the viewer will read, and so the largest one it can save back.
 const READ_BUDGET_BYTES: u64 = 2 * 1024 * 1024;
 
@@ -404,6 +452,42 @@ pub fn read_file_bytes(path: String, max_bytes: Option<u64>) -> Result<FileBytes
         data: BASE64.encode(&bytes),
         size,
     })
+}
+
+/// Most paths one `stat_paths` call answers; the frontend batches under this.
+const STAT_BATCH_MAX: usize = 2000;
+
+/// What each path is on disk: `"file"`, `"dir"`, or `None` for anything else.
+///
+/// The chat asks this about every path-like string in what it renders, and
+/// only makes links of the ones that exist: prose is full of `and/or` and
+/// `Node.js`. Only absolute paths are answered (the pane resolves against its
+/// session's folder first), and only a stat is made, never a read, so what this
+/// can tell anyone is no more than `ls` would.
+#[tauri::command(async)]
+pub fn stat_paths(paths: Vec<String>) -> Result<Vec<Option<&'static str>>, String> {
+    if paths.len() > STAT_BATCH_MAX {
+        return Err(format!("at most {STAT_BATCH_MAX} paths per call"));
+    }
+    Ok(paths
+        .iter()
+        .map(|path| path_kind(Path::new(path)))
+        .collect())
+}
+
+/// `"file"` or `"dir"`, following symlinks; `None` for missing, relative or special.
+fn path_kind(path: &Path) -> Option<&'static str> {
+    if !path.is_absolute() {
+        return None;
+    }
+    let metadata = std::fs::metadata(path).ok()?;
+    if metadata.is_dir() {
+        Some("dir")
+    } else if metadata.is_file() {
+        Some("file")
+    } else {
+        None
+    }
 }
 
 /// Hand a file to the desktop's default application.
@@ -550,6 +634,64 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("scratch dir");
         dir
+    }
+
+    #[test]
+    fn a_file_is_only_read_again_once_it_has_moved() {
+        let dir = scratch("since");
+        let file = dir.join("a.txt");
+        std::fs::write(&file, "one").unwrap();
+        let path = file.to_string_lossy().into_owned();
+        let known = read_text_file_meta(path.clone(), None).unwrap().modified_ms;
+        assert!(read_text_file_since(path.clone(), known).unwrap().is_none());
+        let again = read_text_file_since(path.clone(), known - 1).unwrap();
+        assert_eq!(again.expect("moved").content, "one");
+        std::fs::remove_file(&file).unwrap();
+        assert!(read_text_file_since(path, known).is_err());
+    }
+
+    #[test]
+    fn the_file_list_has_dotfiles_and_leaves_out_git_and_what_it_ignores() {
+        let dir = scratch("list");
+        for sub in [".git", ".github", "src", "target"] {
+            std::fs::create_dir_all(dir.join(sub)).unwrap();
+        }
+        std::fs::write(dir.join(".gitignore"), "target/\n").unwrap();
+        for file in [".git/HEAD", ".github/ci.yml", "src/main.rs", "target/out"] {
+            std::fs::write(dir.join(file), "").unwrap();
+        }
+        let mut listed = list_files(dir.to_string_lossy().into_owned()).unwrap();
+        listed.sort();
+        assert_eq!(listed, [".github/ci.yml", ".gitignore", "src/main.rs"]);
+        assert!(list_files("/no/such/dir".into()).is_err());
+    }
+
+    #[test]
+    fn stat_paths_names_files_and_dirs_and_nothing_else() {
+        let dir = scratch("stat");
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/a.ts"), "").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(dir.join("src/a.ts"), dir.join("link.ts")).unwrap();
+        let at = |rel: &str| dir.join(rel).to_string_lossy().into_owned();
+        let kinds = stat_paths(vec![
+            at("src/a.ts"),
+            at("src"),
+            at("gone.ts"),
+            "src/a.ts".to_string(),
+            at("link.ts"),
+        ])
+        .unwrap();
+        let symlinked = if cfg!(unix) { Some("file") } else { None };
+        assert_eq!(
+            kinds,
+            vec![Some("file"), Some("dir"), None, None, symlinked]
+        );
+    }
+
+    #[test]
+    fn stat_paths_refuses_an_oversized_batch() {
+        assert!(stat_paths(vec!["/".to_string(); STAT_BATCH_MAX + 1]).is_err());
     }
 
     /// A `dir/*` rule ignores the contents but not the directory, which used to

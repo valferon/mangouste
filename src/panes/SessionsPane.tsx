@@ -58,6 +58,7 @@ import {
   type SessionView,
 } from "../lib/sessionOrder";
 import { workspaceGroups, workspacePath } from "../lib/repoRoot";
+import { nextScan, type Scan } from "../lib/sessionScan";
 import { pinnedFirst } from "../lib/sessionStore";
 import {
   mergeVisits,
@@ -426,7 +427,7 @@ const RecapBlock = memo(function RecapBlock({
               <SubagentGlyph running={false} className="recap-glyph" />
               <span className="recap-value">
                 {agent.agentType}
-                {agent.description && <span className="dim"> — {agent.description}</span>}
+                {agent.description && <span className="dim">: {agent.description}</span>}
               </span>
               <span className="recap-count">×{agent.count}</span>
             </div>
@@ -563,6 +564,8 @@ export const SessionsPane = memo(function SessionsPane({
 
   /** Guards against overlapping scans when watcher events arrive in bursts. */
   const inFlight = useRef(false);
+  /** The scan on show, so one that found nothing new can be dropped. */
+  const shownScan = useRef<Scan | null>(null);
   const bodyRef = useRef<HTMLDivElement>(null);
   /** Latest query, so a sweep that lands late can tell it has been superseded. */
   const queryRef = useRef("");
@@ -579,9 +582,11 @@ export const SessionsPane = memo(function SessionsPane({
     if (inFlight.current) return;
     inFlight.current = true;
     try {
-      const scanned = workspaceGroups(await listSessions());
-      setGroups(scanned);
-      onGroups(scanned);
+      const scan = nextScan(shownScan.current, workspaceGroups(await listSessions()), Date.now());
+      if (scan === shownScan.current) return;
+      shownScan.current = scan;
+      setGroups(scan.groups);
+      onGroups(scan.groups);
     } catch {
       // Kept, not cleared: one failed scan (a transcript mid-rotation, a slow
       // disk) used to empty the whole sidebar until the next poll. What was
@@ -604,7 +609,9 @@ export const SessionsPane = memo(function SessionsPane({
       }
       return next.size === current.size ? current : next;
     });
-  }, [groups]);
+    // On the overrides too: one set after the scan that already carries its
+    // title has no new `groups` coming to be checked against.
+  }, [groups, titleOverrides]);
 
   const showTitle = useCallback((sessionId: string, title: string) => {
     setTitleOverrides((current) => new Map(current).set(sessionId, title));
@@ -1406,8 +1413,8 @@ export const SessionsPane = memo(function SessionsPane({
             hit ? `${hit.matchCount} transcript match${hit.matchCount === 1 ? "" : "es"}` : null,
             `${status} · ${shortAge(session.lastActivityMs)} ago`,
             workingLabel || null,
-            elsewhere ? `running in ${windowName(elsewhere)} — click to raise it` : null,
-            pinned ? "pinned — kept through every filter" : null,
+            elsewhere ? `running in ${windowName(elsewhere)}. Click to raise it` : null,
+            pinned ? "pinned, kept through every filter" : null,
             ...threadsOf(threadsApi.threads, session.id).map(
               (t) => `thread: ${t.title}`,
             ),
@@ -1475,7 +1482,7 @@ export const SessionsPane = memo(function SessionsPane({
             <span
               className="window-dot"
               style={{ background: windowTint(elsewhere) }}
-              title={`Running in ${windowName(elsewhere)} — click to raise it`}
+              title={`Running in ${windowName(elsewhere)}. Click to raise it`}
             />
           )}
           {repoLabel && (
@@ -1719,13 +1726,10 @@ export const SessionsPane = memo(function SessionsPane({
           }
         >
           {searching ? (
-            `${matchedCount}/${totalSessions}`
+            `${matchedCount} of ${totalSessions}`
           ) : (
-            <>
-              {tally.needsYou > 0 && <b>{tally.needsYou}? </b>}
-              {tally.review > 0 && `${tally.review}rev `}
-              {tally.live}/{tally.total}
-            </>
+            // The panel above has the breakdown; this is how long the list is.
+            tally.total
           )}
         </span>
         <div className="actions">
@@ -1740,7 +1744,7 @@ export const SessionsPane = memo(function SessionsPane({
               onClick={() => chooseView("projects")}
               title="Sessions under their projects"
             >
-              projects
+              Projects
             </button>
             <button
               className="toggle-button"
@@ -1750,7 +1754,7 @@ export const SessionsPane = memo(function SessionsPane({
               onClick={() => chooseView("recent")}
               title="Every session in one list, last activity first"
             >
-              recent
+              Recent
             </button>
           </span>
           <button
@@ -1966,7 +1970,7 @@ export const SessionsPane = memo(function SessionsPane({
                 <div
                   className="repo-empty-row"
                   onClick={() => onNewSession(group.cwd)}
-                  title="This repo's sessions are listed under their threads — click to start a new one here"
+                  title="This repo's sessions are listed under their threads. Click to start a new one here"
                 >
                   {threadedCount} session{threadedCount === 1 ? "" : "s"} under threads above
                 </div>
@@ -1977,14 +1981,14 @@ export const SessionsPane = memo(function SessionsPane({
                   onClick={() => onNewSession(group.cwd)}
                   title="Start a session in this repo"
                 >
-                  no sessions yet — start one
+                  No sessions yet. Start one
                 </div>
               )}
               {!isCollapsed && isVisitOnly && hiddenCount > 0 && (
                 <div
                   className="repo-empty-row"
                   onClick={() => setShowIdle(true)}
-                  title="These are hidden by the standing filters — click to include idle sessions"
+                  title="These are hidden by the standing filters. Click to include idle sessions"
                 >
                   {hiddenCount} session{hiddenCount === 1 ? "" : "s"} hidden by the filters
                 </div>

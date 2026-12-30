@@ -1,3 +1,4 @@
+/// <reference types="vite/client" />
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   allKeys,
@@ -57,6 +58,27 @@ describe("the key catalogue", () => {
 
   it("namespaces every key, so a reset cannot touch another app's storage", () => {
     expect(allKeys().every((key) => key.startsWith("mangouste."))).toBe(true);
+  });
+
+  /**
+   * A `state` key belongs to one window, which only `KEYS` knows how to spell.
+   * The pane sizes were read by their bare names, so a second window saved its
+   * layout over the main window's.
+   */
+  it("is the only place a window's own keys are spelled out", () => {
+    const sources = import.meta.glob<string>("../**/*.{ts,tsx}", {
+      query: "?raw",
+      import: "default",
+      eager: true,
+    });
+    const names = Object.keys(KEYS.state).map((name) => `mangouste.${name}`);
+    const strays = Object.entries(sources)
+      .filter(([path]) => !path.includes(".test.") && !path.endsWith("/persist.ts"))
+      .flatMap(([path, text]) =>
+        names.filter((name) => text.includes(`"${name}"`)).map((name) => `${path}: ${name}`),
+      );
+    expect(Object.keys(sources).length).toBeGreaterThan(50);
+    expect(strays).toEqual([]);
   });
 
   it("does not claim the schema key itself, which is not app state", () => {

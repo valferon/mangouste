@@ -293,7 +293,8 @@ Rust owns every process and filesystem interaction; the webview is pure UI.
 | `src-tauri/src/ask.rs` | Enter in the Sessions filter: local retrieval, then Haiku ranks the answers |
 | `src-tauri/src/git.rs` | `git` porcelain: status, tracking, log, show, diff |
 | `src/lib/editorFacts.ts` | Caret, EOL, indent and language, in a store of their own |
-| `src-tauri/src/workspace.rs` | Repo discovery, lazy tree, quick-open search |
+| `src/panes/FileView.tsx`, `src/editor/` | The file editor: CodeMirror, and what is ours on top of it |
+| `src-tauri/src/workspace.rs` | Repo discovery, lazy tree, the palette's list of files |
 | `src-tauri/src/format.rs` | Buffer through the repo's own formatter, stdin to stdout |
 | `src-tauri/src/primary.rs` | X11 PRIMARY + CLIPBOARD access |
 | `src-tauri/src/chats.rs` | Owns the child processes; kills them with their window |
@@ -504,13 +505,30 @@ interval covers status decay, which is time-based rather than event-based.
 
 ### Editor
 
-The file viewer is an editor: a textarea, a gutter, and a highlight layer painted
-underneath it, so selection, the caret and the native undo stack are never
-reimplemented. The interesting problem is not the editing but the second writer —
-claude is editing the same tree — so the mtime the bytes were read at rides along
-with every save and a write that would clobber someone else's change is refused.
-That leaves three answers to a conflict, and the pane offers all three: reload and
-lose yours, overwrite anyway, or keep editing.
+The file viewer is an editor, built on [CodeMirror 6](https://codemirror.net).
+It draws only the lines on screen, so a keystroke in an 8,000-line file costs
+what it costs in a short one. Its colours come from the theme like everything
+else's, and the language of a file is loaded the first time one is opened.
+
+What it does is what your hands already know: several carets (`Ctrl+D`,
+`Ctrl+Shift+L`, `Ctrl+Alt+Up`), moving and copying lines (`Alt+Up`,
+`Shift+Alt+Up`), comments (`Ctrl+/`), folding, bracket matching, find and replace
+in the file (`Ctrl+F`, `Ctrl+H`), going to a line (`Ctrl+G`), word wrap
+(`Alt+Z`). There is no language server: completion offers words already in the
+file and the language's own keywords, and nothing is type-checked.
+
+**Change marks** sit beside the line numbers: added, edited, removed, compared
+with the git index as you type. Click one, or press `Alt+F3` for the next, to see
+what was there before and put it back. Staging a file clears its marks, as in VS
+Code.
+
+The interesting problem is not the editing but the second writer: claude is
+editing the same tree. A file on screen follows the disk while you have not
+touched it, keeping your place, and shows what a session wrote within a second or
+two. Once you have typed in it, nothing replaces your text. The mtime the bytes
+were read at rides along with every save, and a write that would clobber someone
+else's change is refused. That leaves three answers to a conflict, and the pane
+offers all three: reload and lose yours, overwrite anyway, or keep editing.
 
 `Shift+Alt+F` reformats the buffer with whatever formatter the repo already uses
 — prettier out of the repo's own `node_modules/.bin` before any global one, then
@@ -534,7 +552,7 @@ Text in, text out — `format_text` pipes the buffer through the formatter's std
 and takes stdout back, and nothing is written to disk on the way. Both halves of
 that matter: an unsaved draft can be formatted at all, and the mtime a save has
 to carry is still the one the file was read at, so the guard above is untouched.
-The result is applied through the textarea rather than by replacing its value, so
+The result is applied as one edit rather than by loading a new file, so
 `Ctrl+Z` takes the format back — a format that cannot be undone is one nobody
 runs on a file they care about.
 
@@ -546,11 +564,12 @@ Chat tabs do retire themselves, though — a strip is not a filing cabinet.
 days, or one whose session you archived, closes without asking. Two days rather
 than one because a session picked up the next morning is still the one you were
 working on. The clock is the conversational watermark, so a tab is not kept alive
-by having been glanced at. Nothing in flight is touched — `active`, `awaiting` and
-`pendingReview` outrank the clock, along with the tab in front and anything
-pinned — and the sweep rides the rail's own scan rather than a timer of its own,
-which is why a window left up overnight does not re-accumulate what the last one
-cleared. This is also the app's standing cost, not only its clutter: every repo's
+by having been glanced at. Nothing in flight is touched: `active` and `awaiting`
+outrank the clock, along with the tab in front, anything pinned, a session with
+something in it you have not seen, a composer with a draft, and for an hour a tab
+that was just in front or just handed a scheduled turn. The sweep rides the rail's
+own scan rather than a timer of its own, which is why a window left up overnight
+does not re-accumulate what the last one cleared. This is also the app's standing cost, not only its clutter: every repo's
 panes stay mounted on purpose, and each mounted chat is a listener on every frame
 its session streams.
 
@@ -559,7 +578,7 @@ by the repo it was opened from and only appears in that repo's strip, so switchi
 to `payments-service` does not put six unrelated files from three other repos in
 front of you. Hidden is still not unmounted: the other repos' panes stay in the
 tree, keeping their streams and their unsaved buffers, exactly as they do across
-an ordinary tab switch. The dashboard is the one tab with no repo, deliberately —
+an ordinary tab switch. The dashboard is a tab with no repo, deliberately:
 it is a cross-repo watch surface, and clicking a row on it *switches repo*, so a
 dashboard owned by one would hide itself the moment it was used. A file reopened
 from a second repo moves rather than clones, because one path is one editor: two
@@ -594,6 +613,10 @@ clicking away cancels too, because a stray click that creates a file called
 `api/routes/users.ts` in one go creates the two directories above it and opens
 the file; the directories it just made are expanded, or the tree would look like
 nothing happened.
+
+Rows are marked with what git says about them: `M` for modified, `A` for added,
+`U` for untracked, `R` for renamed and `!` for a conflict, in the same colours
+Source Control uses. A folder carries a dot when something under it has changed.
 
 Six Rust commands back all of it (`src-tauri/src/fileops.rs`), kept apart from
 the read side because every one of them is destructive in a way a listing never
@@ -1063,8 +1086,8 @@ you did not open, and the next tick tries again.
 
 ## Who last touched each line
 
-`Blame` in the editor's toolbar — or Show Blame in its right-click menu — puts a
-column left of the line numbers: the author and a one-unit age on the first line
+`Blame` in the editor's toolbar, in its menu, in View ▸ Git Blame or in Settings
+puts a column left of the line numbers: the author and a one-unit age on the first line
 of every run, and nothing on the lines under it. Only the first line of a run is
 labelled, because a block of twenty lines from one commit repeating one name
 twenty times is noise, and the gaps are what make the blocks read as blocks. The
@@ -1080,28 +1103,21 @@ every line — on a 5000-line file that shape is the difference between a few KB
 and something bigger than the file.
 
 **Blame describes the file on disk, not the buffer.** So it is re-read on the
-mtime a save moves, and an unsaved edit dims the column instead of re-reading:
-git cannot see a draft, and an insertion above a line means every name below it is
-a row or more out of place. Dimmed and still there rather than hidden — the names
-are still right about the blocks around them, and the hover says why they no
-longer line up.
+mtime a save moves. In between, the names are pinned to the text rather than to
+row numbers: type three lines above a function and its names move down with it,
+and the new lines have none, because git cannot see a draft.
 
 Lines you have not committed come back from git under an all-zero sha, and they
-are labelled `Uncommitted` in the same amber the status bar marks uncommitted work
-with, rather than left blank: "this line is yours and unsaved" is the most useful
+are labelled `Uncommitted` in the colour the Explorer marks a modified file with,
+rather than left blank: "this line is yours and unsaved" is the most useful
 thing the column can say about it. A file git has no history for — an untracked
 one — fails, and git's own refusal goes in the editor bar, where it is a note
 rather than an error: it does not stop you editing the file.
 
-The column is one DOM node per line with no virtualisation, like the gutter beside
-it, so the Rust side stops at 20 000 lines — past that the column runs out, which
-is visible and cheap, where tens of thousands of nodes for a generated file would
-not be. It is a third scroller driven from the textarea's own `scrollTop`, for the
-same reason the gutter is one: a column with a scrollbar of its own drifts out of
-step with the text it describes. And the on/off switch lives in a module store
-rather than in `App` or in each editor, because file editors stay mounted while
-hidden — a per-editor flag would leave the tab behind still showing a column that
-was turned off in the tab in front.
+The Rust side stops at 20 000 lines, past which the column runs out. The on/off
+switch lives in a module store rather than in `App` or in each editor, because
+file editors stay mounted while hidden: a per-editor flag would leave the tab
+behind still showing a column that was turned off in the tab in front.
 
 ## Prompts: the messages you keep typing
 
@@ -1114,32 +1130,62 @@ with "Send on click" is sent straight away instead of waiting for Enter. With no
 session in front, a click opens a new one with the prompt as its draft, and
 does not send it.
 
-A prompt saved with "Always in a new session" never touches the session in
-front: each click opens a fresh chat, in the repo picked beside the checkbox
+A prompt saved to run in a "New session" never touches the session in
+front: each click opens a fresh chat, in the repo picked under it
 (or the active one), and a "send" prompt goes as soon as that session is up.
 Typing in the composer before then cancels the send and leaves you the draft.
 Any other prompt can do the same once from its right-click menu, "Run in a New
 Session".
 
-"On a schedule" takes a five-field cron expression (`0 9 * * 1-5`, `*/30 * * * *`,
-`@daily`; local time, day names and month names allowed) and moves the prompt to
-a Scheduled list that shows when it runs next. A scheduled run always opens a
-new session in the prompt's repo and sends, in the background: no tab or repo
-switch, so it never lands in the middle of something you are typing. The status
-line says when one starts, and the session shows in the rail like any other.
+"Scheduled" takes a five-field cron expression (`0 9 * * 1-5`, `*/30 * * * *`,
+`@daily`; local time, day names and month names allowed) or a day and time to
+run once. A scheduled run always opens a new session in the prompt's repo and
+sends, in the background: no tab or repo switch, so it never lands in the middle
+of something you are typing. The status line says when one starts, and the
+session shows in the rail like any other.
 
 It runs only while mangouste is open, and only the main window fires it, so a
-second window does not double every run. A run whose minute passed while the app
-was closed or the machine asleep is skipped, not replayed late. Clicking a
-scheduled prompt runs it now, in front.
+second window does not double every run. A repeating run whose minute passed
+while the app was closed or the machine asleep is skipped, not replayed late. A
+one-off is the exception: it runs late rather than never, and leaves the list
+once it is sent.
 
-A prompt set to run once goes to a To do list under it instead, soonest first:
-the checks for later, as against the ones that recur.
-
-`+` adds one, the pencil edits it, the bin deletes it after asking once, and a
-right-click reorders (To do keeps its due-date order). The label is optional: a blank one is the prompt's first
-line. The list is a preference, so every window shares it and an edit in one
+`+` adds one, the pencil on a button edits it, the bin deletes it after asking
+once, and a right-click reorders. The magnifier narrows the whole list by name,
+repo, text or schedule, and each heading folds. The label is optional: a blank
+one is the prompt's first line. The list is a preference, so every window shares it and an edit in one
 shows up in the others.
+
+### What is scheduled
+
+Under the buttons, every prompt that runs on its own is listed once, under
+"Recurring" or "One-off". A row is its name and what it is set for: "Weekdays
+09:00", "Mon, Thu 08:30", "5 Jan 09:00". Repeats go by time of day and one-offs
+by date, so a row keeps its place whatever has run; paused ones come last. A cron
+that no date matches is in red. The heading counts down to the next run, and a
+row's tooltip has its own next run, its repo and the cron itself. A green tick
+before the name means it ran today, by itself or from "Run now": that it was
+handed to a session, not that the work got done.
+
+The button in the "Scheduled" heading lists them by repo instead. There, a repo's
+heading can pause or resume all of it and add a prompt to it; pausing the lot is
+not offered while a filter hides part of it.
+
+A click opens the prompt and does not run it. Run now, pause and the rest are on
+the row, under the pointer, and in its right-click menu. A run that was skipped
+says so on the row, with why. One that went ahead has a button that opens the
+session it went to: that is when the prompt was handed over and not whether the
+work got done, which only the session can tell you.
+
+**Pause** keeps a prompt without running it. The minutes that go by meanwhile
+are gone, as they are when the app is closed; a one-off whose time passed while
+it was paused runs as soon as it is resumed, and its row says so.
+
+The editor takes the place of the list while it is open. A prompt half written in
+it is kept while you look at something else in the sidebar, with a dot on the
+bolt, and closing the window asks first, as it does for a file. A one-off with
+changes not saved does not run until you save or cancel; one you only opened runs
+as usual, and the editor closes.
 
 ### Sessions scheduling their own follow-ups
 
@@ -1470,6 +1516,13 @@ it. A mouse-up is ignored for the first 250 ms after a menu opens — a menu tha
 flipped upward to fit on screen puts a row under the pointer, and the release of
 the click that opened it would otherwise pick that row.
 
+### The command palette
+
+`Ctrl+Shift+P` lists every command by name with its shortcut beside it, the ones
+you used last on top. It is the same box as `Ctrl+P`, which finds repos and files,
+and what you type decides which: `>` for commands, `:42` for a line in the file in
+front, anything else for repos and files. `cron.ts:42` opens the file at the line.
+
 ### One declaration per action
 
 Every action is a `Command` — id, label, chord, `run`, plus `checked`/`disabled` —
@@ -1500,11 +1553,17 @@ Single source of truth: `src/lib/keybindings.ts`.
 | --- | --- |
 | `Enter` | Send message |
 | `Shift+Enter` | Newline in composer |
-| `Ctrl+P` | Open recent — type-to-filter repo switcher |
+| `Shift+Tab` | Next permission mode, in the composer: ask, accept edits, plan |
+| `Ctrl+P` | Open a repo or a file, by name |
+| `Ctrl+Shift+P` | Every command, by name |
 | `Ctrl+N` | New session in the active repo |
 | `Ctrl+Shift+N` | Second window on the same sessions |
 | `Ctrl+W` | Close the tab in front |
 | `Ctrl+S` | Save the file in front |
+| `Ctrl+F` / `Ctrl+H` | Find, or replace, in the file |
+| `Ctrl+G` | Go to a line |
+| `Alt+F3` | Next change in the file, with what it replaced |
+| `Alt+Z` | Word wrap |
 | `Shift+Alt+F` | Reformat the file with the repo's own formatter |
 | `Ctrl+,` | Settings |
 | `Ctrl+\`` | Toggle terminal |
@@ -1513,7 +1572,7 @@ Single source of truth: `src/lib/keybindings.ts`.
 | `Ctrl+Shift+W` | Close terminal pane |
 | `Ctrl+Shift+M` | Dock the terminal panel bottom / right |
 | `Ctrl+B` | Toggle left sidebar |
-| `Ctrl+Shift+E/F/G` | Explorer / Find & Replace / Source Control |
+| `Ctrl+Shift+E/F/G/H/K` | Explorer / Find & Replace / Source Control / Git History / Prompts |
 | `Ctrl+Shift+D` | Dashboard |
 | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | Zoom in, out, reset |
 | `F11` | Full screen |
@@ -1549,9 +1608,11 @@ twisty to collapse it. Each repo keeps its own terminals, and they keep running
 while another repo is in front — switching back finds the same shells with their
 scrollback, not fresh logins, and the panel open or hidden the way you left it
 there. `Ctrl+P` opens a type-to-filter palette ranked by real
-session recency, with every other git repo under `~/workspace` below that.
-Matching is a subsequence test on the repo name plus a substring test on the
-full path, so `pay` finds `payments-service` and `ws/an` finds `~/workspace/ansible`.
+session recency, with every other git repo under `~/workspace` below that, and
+the active repo's own files as soon as you type. Letters match in order and need
+not be together, and the start of a word counts for more than its middle, so `pay`
+finds `payments-service` and `fvw` finds `FileView.tsx`. `Shift+Enter` on a repo
+opens it in a second window.
 
 ## A second window
 
@@ -1600,8 +1661,8 @@ backend.
   Source Control writes — see The whole history above
 - Streaming text. `stream_event` deltas drive the spinner and the "preparing
   tool" state, but prose still appears when the turn settles, not as it arrives
-- Quick-open over file names. The palette ranks repos and sessions; `search_files`
-  is wired to the composer's `@` mention menu instead
+- A language server. The editor completes from the words in the file; it does not
+  know types, go to definition or rename a symbol
 - Updating itself. The app notices a new release and shows its notes; installing
   one is a download in a browser. See Knowing there is a newer mangouste above
   for why, and what it would cost to change

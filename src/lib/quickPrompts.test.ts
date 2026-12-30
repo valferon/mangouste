@@ -1,4 +1,5 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { cronMatches, parseCron } from "./cron";
 import {
   addPrompt,
   appendToDraft,
@@ -6,6 +7,7 @@ import {
   claimMinute,
   cleanPrompts,
   deriveLabel,
+  dueOneOffs,
   duplicateDraft,
   exportPrompts,
   fromLocalInput,
@@ -14,14 +16,19 @@ import {
   parseClock,
   splitLocal,
   groupOf,
-  laterByDue,
+  heldPrompt,
+  holdPrompt,
   importPrompts,
   parseImport,
+  readFired,
+  releasePrompt,
   toLocalInput,
   movePrompt,
   normaliseDraft,
   removePrompt,
+  setPaused,
   updatePrompt,
+  type FiredLedger,
   type QuickPrompt,
 } from "./quickPrompts";
 
@@ -135,12 +142,8 @@ describe("schedules", () => {
     expect(groupOf(prompt("a"))).toBe("here");
   });
 
-  it("puts a one-off in the to-do list, soonest first", () => {
-    const late = prompt("late", { newSession: true, at: "2026-11-23T09:30:00Z" });
-    const soon = prompt("soon", { newSession: true, at: "2026-11-10T09:30:00Z" });
-    const daily = prompt("daily", { newSession: true, schedule: "@daily" });
-    expect(groupOf(soon)).toBe("later");
-    expect(laterByDue([late, daily, soon, prompt("b")]).map((p) => p.id)).toEqual(["soon", "late"]);
+  it("groups a one-off apart from what repeats", () => {
+    expect(groupOf(prompt("a", { newSession: true, at: "2026-11-10T09:30:00Z" }))).toBe("later");
   });
 });
 
@@ -216,6 +219,138 @@ describe("claimMinute", () => {
 
   it("drops the entries of prompts that are gone", () => {
     expect(claimMinute({ gone: 5, b: 7 }, "a", 100, live)).toEqual({ a: 100, b: 7 });
+  });
+});
+
+/**
+ * The night the clocks go back has one hour twice. Keyed on the epoch minute
+ * alone, a daily prompt set inside it started two sessions.
+ */
+describe("claimMinute when the clocks go back", () => {
+  afterEach(() => vi.unstubAllEnvs());
+
+  /** Every minute `expression` is claimed on from 00:00Z to 03:00Z, as UTC times. */
+  const claims = (expression: string): string[] => {
+    vi.stubEnv("TZ", "Europe/Paris");
+    const parsed = parseCron(expression);
+    if (!parsed.ok) throw new Error(parsed.error);
+    const start = Date.parse("2026-10-25T00:00:00Z");
+    let ledger: FiredLedger = {};
+    const fired: string[] = [];
+    for (let step = 0; step < 180; step += 1) {
+      const now = new Date(start + step * 60_000);
+      if (!cronMatches(parsed.cron, now)) continue;
+      const minute = now.getTime() / 60_000;
+      const local = parsed.cron.hourAny ? null : toLocalInput(now.toISOString());
+      const claimed = claimMinute(ledger, "a", minute, new Set(["a"]), local);
+      if (!claimed) continue;
+      ledger = claimed;
+      fired.push(now.toISOString().slice(11, 16));
+    }
+    return fired;
+  };
+
+  it("claims a fixed hour once", () => {
+    expect(claims("30 2 * * *")).toEqual(["00:30"]);
+  });
+
+  it("claims each minute of a fixed hour once, not only the last one", () => {
+    expect(claims("0,30 2 * * *")).toEqual(["00:00", "00:30"]);
+  });
+
+  it("claims both passes for an hourly prompt", () => {
+    expect(claims("30 * * * *")).toEqual(["00:30", "01:30", "02:30"]);
+    expect(claims("30 */1 * * *")).toEqual(["00:30", "01:30", "02:30"]);
+  });
+
+  it("runs again at the same local time after a flight west", () => {
+    // 09:00 in Paris, then 09:00 in New York six hours later: a new morning
+    // for the person, not the repeated hour.
+    const live = new Set(["a"]);
+    const paris = claimMinute({}, "a", 1000, live, "2026-11-10T09:00");
+    expect(claimMinute(paris!, "a", 1360, live, "2026-11-10T09:00")).not.toBeNull();
+  });
+
+  it("reads a ledger written before local times were kept", () => {
+    const stored = JSON.stringify({ a: 100, b: { minute: 101, local: "2026-10-25T02:30" } });
+    vi.stubGlobal("localStorage", { getItem: () => stored });
+    expect(readFired()).toEqual({ a: 100, b: { minute: 101, local: "2026-10-25T02:30" } });
+    expect(claimMinute(readFired(), "a", 100, new Set(["a"]), "2026-10-25T02:30")).toBeNull();
+    expect(claimMinute(readFired(), "a", 101, new Set(["a"]), "2026-10-25T02:31")).not.toBeNull();
+    vi.unstubAllGlobals();
+  });
+});
+
+/**
+ * A one-off coming due under an open editor sent the old text, left the list
+ * and took the editor with it, along with everything typed there.
+ */
+describe("holding a one-off that is being edited", () => {
+  const now = new Date("2026-11-16T09:00:30.000Z");
+  const list = [
+    prompt("a", { at: "2026-11-16T09:00:00.000Z" }),
+    prompt("b", { at: "2026-11-16T08:00:00.000Z" }),
+  ];
+  const due = () => dueOneOffs(list, now, heldPrompt()).map((entry) => entry.id);
+
+  it("leaves it out while held, and only it", () => {
+    holdPrompt("a");
+    expect(due()).toEqual(["b"]);
+    releasePrompt("a");
+    expect(due()).toEqual(["b", "a"]);
+  });
+
+  it("is not released by an editor that has since closed on another prompt", () => {
+    holdPrompt("b");
+    releasePrompt("a");
+    expect(heldPrompt()).toBe("b");
+    releasePrompt("b");
+    expect(heldPrompt()).toBeNull();
+  });
+});
+
+describe("pausing", () => {
+  const now = new Date("2026-11-16T09:00:30.000Z");
+  const daily = prompt("daily", { schedule: "0 9 * * *", submit: true, newSession: true });
+  const once = prompt("once", { at: "2026-11-16T09:00:00.000Z", submit: true, newSession: true });
+  const button = prompt("button");
+
+  it("touches only the timed prompts it is given", () => {
+    const next = setPaused([daily, once, button], new Set(["daily", "button"]), true);
+    expect(next.map((entry) => entry.paused)).toEqual([true, undefined, undefined]);
+    expect(daily.paused).toBeUndefined();
+  });
+
+  it("leaves no trace on resume", () => {
+    const paused = setPaused([daily], new Set(["daily"]), true);
+    expect(setPaused(paused, new Set(["daily"]), false)).toEqual([daily]);
+  });
+
+  it("keeps a due one-off from running until it is resumed", () => {
+    const paused = setPaused([once], new Set(["once"]), true);
+    expect(dueOneOffs(paused, now)).toEqual([]);
+    expect(dueOneOffs(setPaused(paused, new Set(["once"]), false), now)).toEqual([once]);
+  });
+
+  it("survives a round trip through the store, and only as true", () => {
+    const stored = (paused: unknown) => cleanPrompts([{ ...daily, paused }])[0];
+    expect(stored(true).paused).toBe(true);
+    for (const other of [false, "yes", 1, null, undefined]) expect(stored(other)).toEqual(daily);
+    expect(cleanPrompts([{ ...button, paused: true }])[0].paused).toBeUndefined();
+  });
+
+  it("survives an edit, and goes when the prompt stops being timed", () => {
+    const [paused] = setPaused([daily], new Set(["daily"]), true);
+    expect(updatePrompt([paused], "daily", { ...paused, text: "new" })[0]).toMatchObject({ text: "new", paused: true });
+    expect(updatePrompt([paused], "daily", { ...paused, schedule: null })[0].paused).toBeUndefined();
+  });
+
+  it("goes with an export, and not with a copy", () => {
+    const [paused] = setPaused([daily], new Set(["daily"]), true);
+    const read = parseImport(exportPrompts([paused]), now);
+    expect(read.ok && read.prompts[0].paused).toBe(true);
+    expect(read.ok && importPrompts([], read.prompts, false, () => "x")[0].paused).toBe(true);
+    expect(duplicateDraft(paused).paused).toBeUndefined();
   });
 });
 

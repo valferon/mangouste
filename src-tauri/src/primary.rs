@@ -156,14 +156,58 @@ pub fn clipboard_image() -> Result<Option<ClipboardImage>, String> {
     let height = image.height as u32;
     let buffer = image::RgbaImage::from_raw(width, height, image.bytes.into_owned())
         .ok_or("clipboard image had an unexpected buffer size")?;
+    encode_for_block(buffer).map(Some)
+}
 
+/// Largest image file `image_file` will decode. A photo straight off a phone is
+/// a few MB; past this it is a scan or a RAW export, and decoding it would hold
+/// the worker for seconds to produce something capped at `MAX_EDGE` anyway.
+const IMAGE_FILE_MAX_BYTES: u64 = 40 * 1024 * 1024;
+
+/// Read an image file dropped on a chat, sized and encoded like a pasted one.
+///
+/// PNG, JPEG, GIF (first frame) and WebP, which is what an image block can
+/// carry. The path comes from the drop itself, which is the user handing the
+/// file over; nothing here reaches past it.
+#[tauri::command(async)]
+pub fn image_file(path: String) -> Result<ClipboardImage, String> {
+    let metadata = std::fs::metadata(&path).map_err(|e| e.to_string())?;
+    if !metadata.is_file() {
+        return Err("not a regular file".to_string());
+    }
+    if metadata.len() > IMAGE_FILE_MAX_BYTES {
+        return Err(format!(
+            "image is {} MB, more than the {} MB a drop takes",
+            metadata.len() / (1024 * 1024),
+            IMAGE_FILE_MAX_BYTES / (1024 * 1024)
+        ));
+    }
+    let mut decoder = image::ImageReader::open(&path)
+        .map_err(|e| e.to_string())?
+        .with_guessed_format()
+        .map_err(|e| e.to_string())?
+        .into_decoder()
+        .map_err(|e| format!("could not read image: {e}"))?;
+    // A phone stores its photos sideways and says so in EXIF; without this the
+    // attachment arrives rotated. A missing or unreadable tag means upright.
+    let orientation = image::ImageDecoder::orientation(&mut decoder)
+        .unwrap_or(image::metadata::Orientation::NoTransforms);
+    let mut decoded = image::DynamicImage::from_decoder(decoder)
+        .map_err(|e| format!("could not read image: {e}"))?;
+    decoded.apply_orientation(orientation);
+    encode_for_block(decoded.into_rgba8())
+}
+
+/// Downscale to `MAX_EDGE` and encode as a base64 PNG, for an image block.
+fn encode_for_block(buffer: image::RgbaImage) -> Result<ClipboardImage, String> {
+    let (width, height) = buffer.dimensions();
     // Downscale before encoding: cheaper to encode and far cheaper to send.
     let scaled = if width.max(height) > MAX_EDGE {
         let ratio = MAX_EDGE as f32 / width.max(height) as f32;
         image::imageops::resize(
             &buffer,
-            (width as f32 * ratio).round() as u32,
-            (height as f32 * ratio).round() as u32,
+            ((width as f32 * ratio).round() as u32).max(1),
+            ((height as f32 * ratio).round() as u32).max(1),
             image::imageops::FilterType::Triangle,
         )
     } else {
@@ -174,12 +218,52 @@ pub fn clipboard_image() -> Result<Option<ClipboardImage>, String> {
     let mut png = std::io::Cursor::new(Vec::new());
     image::DynamicImage::ImageRgba8(scaled)
         .write_to(&mut png, image::ImageFormat::Png)
-        .map_err(|e| format!("could not encode clipboard image: {e}"))?;
+        .map_err(|e| format!("could not encode image: {e}"))?;
 
-    Ok(Some(ClipboardImage {
+    Ok(ClipboardImage {
         media_type: "image/png".to_string(),
         data: BASE64.encode(png.into_inner()),
         width: out_width,
         height: out_height,
-    }))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("mangouste-primary-{name}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        dir
+    }
+
+    #[test]
+    fn image_file_downscales_a_large_png_to_the_block_edge() {
+        let path = scratch("large").join("wide.png");
+        image::RgbaImage::new(3136, 1000).save(&path).unwrap();
+        let block = image_file(path.to_string_lossy().into_owned()).unwrap();
+        assert_eq!((block.width, block.height), (1568, 500));
+        assert_eq!(block.media_type, "image/png");
+        assert!(BASE64.decode(&block.data).unwrap().starts_with(b"\x89PNG"));
+    }
+
+    #[test]
+    fn image_file_reads_a_jpeg_and_keeps_a_small_one_whole() {
+        let path = scratch("jpeg").join("photo.jpg");
+        image::RgbImage::new(40, 30).save(&path).unwrap();
+        let block = image_file(path.to_string_lossy().into_owned()).unwrap();
+        assert_eq!((block.width, block.height), (40, 30));
+    }
+
+    #[test]
+    fn image_file_refuses_what_is_not_an_image() {
+        let dir = scratch("refuse");
+        let text = dir.join("notes.png");
+        std::fs::write(&text, "not an image").unwrap();
+        assert!(image_file(text.to_string_lossy().into_owned()).is_err());
+        assert!(image_file(dir.to_string_lossy().into_owned()).is_err());
+        assert!(image_file(dir.join("gone.png").to_string_lossy().into_owned()).is_err());
+    }
 }

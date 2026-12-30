@@ -19,5 +19,5 @@ export function daysInRange(days: DayStat[], range: Range, now = Date.now()): Da
 
 /** Button text for a window. The unbounded one has no day count to show. */
 export function rangeLabel(range: Range): string {
-  return range === 0 ? "all" : `${range}d`;
+  return range === 0 ? "All" : `${range}d`;
 }

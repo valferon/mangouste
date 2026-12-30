@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   countsLabel,
   filesInScope,
+  patchKey,
   sameChanges,
   scopeOptions,
   scopeSince,
@@ -21,6 +22,8 @@ function file(path: string, adds: number | null, dels: number | null, touchedMs 
     untracked: false,
     lastTouchMs: touchedMs,
     touches: touchedMs === 0 ? 0 : 1,
+    mtimeMs: NOW,
+    size: 100,
   };
 }
 
@@ -135,8 +138,34 @@ describe("sameChanges", () => {
     expect(sameChanges(before, after)).toBe(false);
   });
 
+  it("sees a rewrite that keeps the counts", () => {
+    // A second `sed` over the same line: still +1 -1, and no tool call dates it.
+    const before = file("src/a.ts", 1, 1, 0);
+    expect(sameChanges(changes([before]), changes([{ ...before, mtimeMs: NOW + 5 }]))).toBe(false);
+    expect(sameChanges(changes([before]), changes([{ ...before, size: 101 }]))).toBe(false);
+  });
+
   it("treats null as its own value", () => {
     expect(sameChanges(null, null)).toBe(true);
     expect(sameChanges(null, changes([]))).toBe(false);
+  });
+});
+
+describe("patchKey", () => {
+  const before = file("src/a.ts", 1, 1, 0);
+
+  it("is the same for a poll that found the file as it was", () => {
+    expect(patchKey("abc1234", { ...before })).toBe(patchKey("abc1234", before));
+  });
+
+  it("moves when the file is rewritten with the same counts", () => {
+    expect(patchKey("abc1234", { ...before, mtimeMs: NOW + 5 })).not.toBe(
+      patchKey("abc1234", before),
+    );
+    expect(patchKey("abc1234", { ...before, size: 101 })).not.toBe(patchKey("abc1234", before));
+  });
+
+  it("moves with the baseline", () => {
+    expect(patchKey("def5678", before)).not.toBe(patchKey("abc1234", before));
   });
 });

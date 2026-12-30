@@ -14,6 +14,8 @@ export interface MenuAction {
   label: string;
   /** Right-aligned chord, from `CHORD`. Never a second source of truth. */
   accelerator?: string;
+  /** Right-aligned, dim: what the choice means, where its name does not say. */
+  hint?: string;
   /** Renders a tick column. `false` reserves the column but leaves it blank. */
   checked?: boolean;
   disabled?: boolean;

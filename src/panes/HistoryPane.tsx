@@ -2,9 +2,11 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { copyText } from "../lib/editing";
 import {
+  appendPage,
   breaksAncestry,
   layoutGraph,
   layoutList,
+  reloadLimit,
   type GraphEdge,
   type GraphRow,
 } from "../lib/graph";
@@ -314,16 +316,16 @@ export const HistoryPane = memo(function HistoryPane({
   /** A range is its own starting point, so `--all` has nothing to add to it. */
   const allBranches = range === undefined && branch === "";
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (limit: number) => {
     const id = (queryId.current += 1);
     setLoading(true);
     try {
       // `allBranches` is false when a branch is picked: the branch *is* the
       // starting point then, and `--all` would widen it straight back out.
-      const page = await gitLog(cwd, PAGE, 0, allBranches, query);
+      const page = await gitLog(cwd, limit, 0, allBranches, query);
       if (queryId.current !== id) return;
       setCommits(page);
-      setMore(page.length === PAGE);
+      setMore(page.length === limit);
       setError(null);
       setSelected((current) =>
         current !== null && page.some((commit) => commit.sha === current)
@@ -346,7 +348,9 @@ export const HistoryPane = memo(function HistoryPane({
     try {
       const page = await gitLog(cwd, PAGE, commits.length, allBranches, query);
       if (queryId.current !== id) return;
-      setCommits((current) => [...current, ...page]);
+      setCommits((current) => appendPage(current, page));
+      // Off the page as git sent it: one that overlapped is still a full page,
+      // with more history behind it.
       setMore(page.length === PAGE);
     } catch (e) {
       if (queryId.current === id) setError(String(e));
@@ -360,18 +364,23 @@ export const HistoryPane = memo(function HistoryPane({
    * than on the effect running, so being switched to and away from a dozen
    * times costs a dozen nothings — and a filter typed while the tab was hidden
    * is still picked up the moment it comes back.
+   *
+   * In two halves, because they mean different things: another repo or filter is
+   * another history, while a token is the same one read again, which keeps the
+   * pages already loaded.
    */
-  const queryKey = useMemo(
-    () => JSON.stringify({ cwd, query, refreshToken, reloadToken }),
-    [cwd, query, refreshToken, reloadToken],
-  );
-  const loadedKey = useRef<string | null>(null);
+  const historyKey = useMemo(() => JSON.stringify({ cwd, query }), [cwd, query]);
+  const tokenKey = `${refreshToken}|${reloadToken}`;
+  const loadedKey = useRef<{ history: string; token: string } | null>(null);
+  const loadedCount = useRef(0);
+  loadedCount.current = commits.length;
   useEffect(() => {
     if (!visible || cwd === "") return;
-    if (loadedKey.current === queryKey) return;
-    loadedKey.current = queryKey;
-    void load();
-  }, [visible, queryKey, cwd, load]);
+    const sameHistory = loadedKey.current?.history === historyKey;
+    if (sameHistory && loadedKey.current?.token === tokenKey) return;
+    loadedKey.current = { history: historyKey, token: tokenKey };
+    void load(reloadLimit(PAGE, loadedCount.current, sameHistory));
+  }, [visible, historyKey, tokenKey, cwd, load]);
 
   useEffect(() => {
     if (!visible || cwd === "") return;

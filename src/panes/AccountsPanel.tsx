@@ -156,6 +156,7 @@ export function AccountsPanel() {
                       value={renameDraft}
                       maxLength={MAX_LABEL}
                       spellCheck={false}
+                      data-owns-escape
                       // What it goes back to being called when left blank.
                       placeholder={account.email ?? account.name}
                       onChange={(event) => setRenameDraft(event.target.value)}

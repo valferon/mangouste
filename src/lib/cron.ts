@@ -19,6 +19,12 @@ export interface Cron {
   /** Whether each day field was `*`, which decides the AND/OR rule above. */
   domAny: boolean;
   dowAny: boolean;
+  /**
+   * Whether every hour matches. The night the clocks go back has one hour
+   * twice, and an hourly schedule wants both; one that names its hours wants a
+   * single run (see `claimMinute`).
+   */
+  hourAny: boolean;
 }
 
 export type CronParse = { ok: true; cron: Cron } | { ok: false; error: string };
@@ -118,6 +124,7 @@ export function parseCron(expression: string): CronParse {
       dow,
       domAny: fields[2] === "*",
       dowAny: fields[4] === "*",
+      hourAny: sets[1].size === 24,
     },
   };
 }
@@ -174,16 +181,44 @@ export function nextRun(cron: Cron, from: Date): Date | null {
   return null;
 }
 
+/** Day and month names for captions, spelled one way on every machine. */
+export const WEEKDAY_NAMES = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"] as const;
+export const MONTH_NAMES = [
+  "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+] as const;
+
+/** `09:00`: 24h whatever the locale, as the field a time is typed into is. */
+export function clockText(when: Date): string {
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${pad(when.getHours())}:${pad(when.getMinutes())}`;
+}
+
+/** `5 Jan`. */
+export const dateText = (when: Date): string => `${when.getDate()} ${MONTH_NAMES[when.getMonth()]}`;
+
+/** Midnight at the start of `when`'s day, on this machine's clock. */
+export const startOfDay = (when: Date): Date =>
+  new Date(when.getFullYear(), when.getMonth(), when.getDate());
+
+/**
+ * How many calendar days `when` is after `now`: 0 is today, whatever the time.
+ *
+ * Rounded, not floored: a day the clocks change on is 23 or 25 hours long, and
+ * dividing by 24 put a late evening on such a day into the one after it.
+ */
+export function daysAhead(when: Date, now: Date): number {
+  return Math.round((startOfDay(when).getTime() - startOfDay(now).getTime()) / 86_400_000);
+}
+
 /**
  * When a run is, said briefly: the time alone today, the weekday within the
  * week, the date beyond that.
  */
 export function formatRun(when: Date, now: Date): string {
-  const time = when.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
-  const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
-  const days = Math.floor((when.getTime() - startOfToday) / 86_400_000);
+  const time = clockText(when);
+  const days = daysAhead(when, now);
   if (days === 0) return time;
   if (days === 1) return `tomorrow ${time}`;
-  if (days < 7) return `${when.toLocaleDateString([], { weekday: "short" })} ${time}`;
-  return `${when.toLocaleDateString([], { day: "numeric", month: "short" })} ${time}`;
+  if (days > 1 && days < 7) return `${WEEKDAY_NAMES[when.getDay()]} ${time}`;
+  return `${dateText(when)} ${time}`;
 }

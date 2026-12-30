@@ -33,13 +33,16 @@ import {
 import {
   copyText,
   cutFrom,
+  cutFromRich,
   isEditable,
   pasteInto,
+  pasteIntoRich,
   redoIn,
   selectAllIn,
   selectionAt,
   undoIn,
 } from "./editing";
+import { richFieldAt } from "./richField";
 import { openExternal } from "./ipc";
 import { CHORD, formatChord } from "./keybindings";
 import {
@@ -71,6 +74,9 @@ function linkAt(target: EventTarget | null): HTMLAnchorElement | null {
  */
 export function editingEntries(target: EventTarget | null): MenuEntry[] {
   const field = isEditable(target) ? target : null;
+  // The code editor is not a field, but has every one of a field's answers.
+  const rich = field ? null : richFieldAt(target);
+  const canEdit = field !== null || rich?.readOnly === false;
   const selection = selectionAt(target);
   const link = linkAt(target);
   const href = link?.getAttribute("href") ?? null;
@@ -79,14 +85,22 @@ export function editingEntries(target: EventTarget | null): MenuEntry[] {
     href && { label: "Open Link in Browser", run: () => void openExternal(href) },
     href && { label: "Copy Link Address", run: () => void copyText(href) },
     href && "separator",
-    field && { label: "Undo", accelerator: CHORD.undo, run: () => undoIn(field) },
-    field && { label: "Redo", accelerator: CHORD.redo, run: () => redoIn(field) },
-    field && "separator",
-    field && {
+    canEdit && {
+      label: "Undo",
+      accelerator: CHORD.undo,
+      run: () => (field ? undoIn(field) : rich?.undo()),
+    },
+    canEdit && {
+      label: "Redo",
+      accelerator: CHORD.redo,
+      run: () => (field ? redoIn(field) : rich?.redo()),
+    },
+    canEdit && "separator",
+    canEdit && {
       label: "Cut",
       accelerator: CHORD.cut,
       disabled: !selection,
-      run: () => void cutFrom(field),
+      run: () => void (field ? cutFrom(field) : rich && cutFromRich(rich)),
     },
     {
       label: "Copy",
@@ -94,7 +108,11 @@ export function editingEntries(target: EventTarget | null): MenuEntry[] {
       disabled: !selection,
       run: () => void copyText(selection),
     },
-    field && { label: "Paste", accelerator: CHORD.paste, run: () => void pasteInto(field) },
+    canEdit && {
+      label: "Paste",
+      accelerator: CHORD.paste,
+      run: () => void (field ? pasteInto(field) : rich && pasteIntoRich(rich)),
+    },
     "separator",
     { label: "Select All", accelerator: CHORD.selectAll, run: () => selectAllIn(target) },
   ];
@@ -107,6 +125,11 @@ export interface MenuRequest {
   /** Viewport coordinates of the top-left corner the menu should grow from. */
   x: number;
   y: number;
+  /**
+   * Where the bottom edge goes instead, when growing down would run off the
+   * window. The top of the button that opened it, so the menu never covers it.
+   */
+  flipY?: number;
   /** Names the opener, so a menu bar can keep its button lit. */
   ownerId?: string;
   /** ArrowLeft/ArrowRight at the top level. What a menu bar walks with. */
@@ -392,6 +415,7 @@ function Surface({ request, onClose }: { request: OpenMenu; onClose: () => void 
       path={path}
       x={request.x}
       y={request.y}
+      flipY={request.flipY}
       onHover={setPath}
       onPick={pickFromMouse}
     />
@@ -408,11 +432,12 @@ interface PanelProps {
   y: number;
   /** Left edge a submenu flips to when it would run off the right of the screen. */
   flipTo?: number;
+  flipY?: number;
   onHover: (path: number[]) => void;
   onPick: (item: MenuAction, path: number[]) => void;
 }
 
-function Panel({ entries, level, path, x, y, flipTo, onHover, onPick }: PanelProps) {
+function Panel({ entries, level, path, x, y, flipTo, flipY, onHover, onPick }: PanelProps) {
   const box = useRef<HTMLDivElement | null>(null);
   const rows = useRef(new Map<number, HTMLDivElement>());
   const [placed, setPlaced] = useState<{ x: number; y: number } | null>(null);
@@ -433,9 +458,9 @@ function Panel({ entries, level, path, x, y, flipTo, onHover, onPick }: PanelPro
     const overflowX = x + width > limitX;
     setPlaced({
       x: Math.max(MARGIN, overflowX ? (flipTo === undefined ? limitX - width : flipTo - width) : x),
-      y: Math.max(MARGIN, y + height > limitY ? limitY - height : y),
+      y: Math.max(MARGIN, y + height > limitY ? (flipY ?? limitY) - height : y),
     });
-  }, [x, y, flipTo, entries]);
+  }, [x, y, flipTo, flipY, entries]);
 
   // The submenu hangs off its parent row, so it needs that row's box — which
   // only exists after the parent panel has been laid out and positioned.
@@ -517,6 +542,7 @@ function Panel({ entries, level, path, x, y, flipTo, onHover, onPick }: PanelPro
                 <span className="menu-check">{entry.checked ? "✓" : ""}</span>
               )}
               <span className="menu-label">{entry.label}</span>
+              {entry.hint && <span className="menu-hint">{entry.hint}</span>}
               {entry.accelerator && (
                 <span className="menu-accel">{formatChord(entry.accelerator)}</span>
               )}

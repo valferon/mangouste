@@ -12,6 +12,7 @@
  */
 
 import { clipboardGet, clipboardSet } from "./ipc";
+import { richFieldAt, type RichField } from "./richField";
 
 export type Editable = HTMLInputElement | HTMLTextAreaElement;
 
@@ -57,6 +58,8 @@ export function selectionAt(target: EventTarget | null): string {
     const end = target.selectionEnd ?? 0;
     return end > start ? target.value.slice(start, end) : "";
   }
+  const rich = richFieldAt(target);
+  if (rich) return rich.selection();
   return window.getSelection()?.toString() ?? "";
 }
 
@@ -93,6 +96,27 @@ export async function pasteInto(element: Editable): Promise<void> {
   }
 }
 
+/** `cutFrom`, for the code editor. */
+export async function cutFromRich(field: RichField): Promise<void> {
+  const text = field.selection();
+  if (!text) return;
+  await copyText(text);
+  field.focus();
+  field.deleteSelection();
+}
+
+/** `pasteInto`, for the code editor. */
+export async function pasteIntoRich(field: RichField): Promise<void> {
+  try {
+    const text = await clipboardGet();
+    if (!text) return;
+    field.focus();
+    field.insert(text);
+  } catch {
+    // As in `pasteInto`: nothing on the clipboard is not an error.
+  }
+}
+
 /** Containers whose text a document-level Select All should stop at. */
 const SELECTION_SCOPE =
   ".selectable, .markdown, .chat-log, .diff-view, .editor, .pane-body, .dashboard-body";
@@ -107,6 +131,12 @@ export function selectAllIn(target: EventTarget | null): void {
   if (isEditable(target)) {
     target.focus();
     target.select();
+    return;
+  }
+  const rich = richFieldAt(target);
+  if (rich) {
+    rich.focus();
+    rich.selectAll();
     return;
   }
   const selection = window.getSelection();

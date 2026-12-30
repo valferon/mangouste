@@ -573,7 +573,7 @@ pub fn format_text(path: String, text: String) -> Result<Formatted, String> {
     // about which one to install, and the install is the whole fix.
     let hint = if candidates.iter().any(|candidate| candidate.node) {
         format!(
-            " — install one in the repo (`npm i -D {}`) or on your PATH",
+            ". Install one in the repo (`npm i -D {}`) or on your PATH",
             looked[0]
         )
     } else {

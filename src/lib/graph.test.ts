@@ -1,6 +1,13 @@
 import { describe, expect, it } from "vitest";
 
-import { breaksAncestry, layoutGraph, layoutList, type GraphEdge } from "./graph";
+import {
+  appendPage,
+  breaksAncestry,
+  layoutGraph,
+  layoutList,
+  reloadLimit,
+  type GraphEdge,
+} from "./graph";
 import type { Commit, LogFilter } from "./types";
 
 /** A commit is only its sha and its parents here; the rest never reaches the layout. */
@@ -128,3 +135,39 @@ describe("a filtered log", () => {
   });
 });
 
+
+describe("appendPage", () => {
+  const shas = (commits: Commit[]) => commits.map((row) => row.sha);
+
+  it("adds the next page after the rows already there", () => {
+    expect(shas(appendPage([commit("d"), commit("c")], [commit("b"), commit("a")]))).toEqual([
+      "d",
+      "c",
+      "b",
+      "a",
+    ]);
+  });
+
+  it("adds only the new commits of a page that overlaps", () => {
+    // Two commits landed on top since the first page, so every offset is out by
+    // two and the next page starts with rows already on screen.
+    const loaded = [commit("e"), commit("d"), commit("c")];
+    const page = [commit("d"), commit("c"), commit("b"), commit("a")];
+    expect(shas(appendPage(loaded, page))).toEqual(["e", "d", "c", "b", "a"]);
+  });
+});
+
+describe("reloadLimit", () => {
+  it("keeps the pages already loaded when the same history is read again", () => {
+    expect(reloadLimit(200, 600, true)).toBe(600);
+  });
+
+  it("never asks for less than a page", () => {
+    expect(reloadLimit(200, 0, true)).toBe(200);
+    expect(reloadLimit(200, 37, true)).toBe(200);
+  });
+
+  it("starts a different history at its first page", () => {
+    expect(reloadLimit(200, 600, false)).toBe(200);
+  });
+});

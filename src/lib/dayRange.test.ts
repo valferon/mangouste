@@ -67,7 +67,7 @@ describe("daysInRange", () => {
 
 describe("rangeLabel", () => {
   it("names the unbounded window rather than counting its days", () => {
-    expect(rangeLabel(0)).toBe("all");
+    expect(rangeLabel(0)).toBe("All");
   });
 
   it("labels every bounded window with its day count", () => {

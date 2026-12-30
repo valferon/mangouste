@@ -5,6 +5,7 @@ import {
   canFastForward,
   describeNews,
   newsKey,
+  refsMoved,
   syncAction,
   syncCounts,
   syncTitle,
@@ -18,6 +19,7 @@ const tracking = (over: Partial<Tracking> = {}): Tracking => ({
   upstream: "origin/main",
   ahead: 0,
   behind: 0,
+  head: "aaaa",
   ...over,
 });
 
@@ -139,7 +141,7 @@ describe("trackingTitle", () => {
       "main\nNo upstream: nothing to compare against",
     );
     expect(trackingTitle(tracking({ branch: "HEAD (no branch)", upstream: null }))).toBe(
-      "Detached HEAD — no branch, no upstream",
+      "Detached HEAD: no branch, no upstream",
     );
     expect(trackingTitle(null)).toBe("Not a git repository");
   });
@@ -196,13 +198,37 @@ describe("syncTitle", () => {
 
   it("sends a push to Source Control rather than offering one", () => {
     expect(syncTitle(tracking({ ahead: 2 }))).toBe(
-      "2 to push — pushing is in Source Control\nClick to fetch",
+      "2 to push, from Source Control\nClick to fetch",
     );
   });
 
   it("does not promise a pull it cannot deliver", () => {
     expect(syncTitle(tracking({ ahead: 1, behind: 2 }))).toBe(
-      "2 commits behind origin/main, and you are ahead — click for why",
+      "2 commits behind origin/main, and you are ahead. Click for why",
     );
+  });
+});
+
+describe("refsMoved", () => {
+  it("is false for a poll that read the same refs", () => {
+    expect(refsMoved(tracking(), tracking())).toBe(false);
+  });
+
+  it("sees a branch switch, and counts that moved", () => {
+    expect(refsMoved(tracking(), tracking({ branch: "feature/x" }))).toBe(true);
+    expect(refsMoved(tracking(), tracking({ ahead: 1 }))).toBe(true);
+    expect(refsMoved(tracking(), tracking({ behind: 2 }))).toBe(true);
+    expect(refsMoved(tracking({ upstream: null }), tracking())).toBe(true);
+  });
+
+  it("sees a commit that moves no count", () => {
+    // An amend, or any commit on a branch with no upstream.
+    const local = { upstream: null };
+    expect(refsMoved(tracking(local), tracking({ ...local, head: "bbbb" }))).toBe(true);
+    expect(refsMoved(tracking({ ...local, head: null }), tracking(local))).toBe(true);
+  });
+
+  it("has nothing to compare the first read of a repo with", () => {
+    expect(refsMoved(null, tracking())).toBe(false);
   });
 });

@@ -13,6 +13,7 @@ mod labels;
 mod permission;
 mod plugins;
 mod primary;
+mod priority;
 mod pty;
 mod recap;
 mod renew;
@@ -29,12 +30,13 @@ pub mod verdict;
 mod windows;
 mod workspace;
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use notify::event::{AccessKind, AccessMode};
-use notify::{EventKind, RecursiveMode};
-use notify_debouncer_full::new_debouncer;
+use notify::{EventKind, RecommendedWatcher, RecursiveMode};
+use notify_debouncer_full::{new_debouncer, Debouncer, RecommendedCache};
 use tauri::menu::{AboutMetadata, Menu, PredefinedMenuItem, Submenu};
 use tauri::{AppHandle, Emitter, Manager, WindowEvent, Wry};
 use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
@@ -63,7 +65,10 @@ pub(crate) fn announce_withdrawn(app: &AppHandle, request_id: &str) {
 ///
 /// 400ms was too tight: a single streaming session produced a rescan several
 /// times a second, and each one re-read every transcript on the machine.
-const SESSIONS_DEBOUNCE: Duration = Duration::from_millis(1500);
+///
+/// The tick rate as well as the timeout, see `watch_transcripts`. An append is
+/// reported between one and two of these after it was made.
+const SESSIONS_DEBOUNCE: Duration = Duration::from_millis(750);
 
 /// Whether a watcher event means a transcript actually moved.
 ///
@@ -93,43 +98,67 @@ fn watch_sessions(app: AppHandle) {
 /// Called at startup for the account in effect, and again on every account
 /// switch: the new account's transcripts may live elsewhere, and a root with
 /// no watcher is a rail that never updates. Switching back must not stack a
-/// second watcher on the first root, hence the set. A root watched through a
-/// symlink and again through its target would be two entries and two
-/// watchers; the cost is a duplicate "changed" ping, which the rail debounces.
+/// second watcher on the first root; see `claim_root`.
 ///
 /// The debouncer is leaked deliberately: it must outlive setup and live for the
 /// whole process, and there is nothing to drop it from.
-pub(crate) fn watch_projects_root(app: AppHandle, root: std::path::PathBuf) {
-    if !root.is_dir() {
+pub(crate) fn watch_projects_root(app: AppHandle, root: PathBuf) {
+    let Some(root) = claim_root(&root) else {
         return;
-    }
-    if !account::watched_roots()
-        .lock()
-        .unwrap()
-        .insert(root.clone())
-    {
-        return;
-    }
+    };
 
     std::thread::spawn(move || {
-        let result = new_debouncer(SESSIONS_DEBOUNCE, None, move |result| {
-            if let Ok(events) = result {
-                let events: Vec<notify_debouncer_full::DebouncedEvent> = events;
-                if events.iter().any(|event| is_transcript_change(&event.kind)) {
-                    let _ = app.emit(EVENT_SESSIONS_CHANGED, ());
-                }
-            }
+        let watched = watch_transcripts(&root, move || {
+            let _ = app.emit(EVENT_SESSIONS_CHANGED, ());
         });
-
-        match result {
-            Ok(mut debouncer) => {
-                if debouncer.watch(&root, RecursiveMode::Recursive).is_ok() {
-                    std::mem::forget(debouncer);
-                }
-            }
+        match watched {
+            Ok(debouncer) => std::mem::forget(debouncer),
             Err(e) => eprintln!("session watcher failed to start: {e}"),
         }
     });
+}
+
+/// The directory to watch for `root`, unless it is watched already.
+///
+/// By its resolved path. The accounts this app makes share `projects` through a
+/// symlink, so the first switch to one put a second watcher on the same
+/// directory for the life of the process, and every change was announced
+/// twice. The event carries no path, so nobody sees which spelling is watched.
+fn claim_root(root: &Path) -> Option<PathBuf> {
+    let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let claimed = root.is_dir()
+        && account::watched_roots()
+            .lock()
+            .unwrap()
+            .insert(root.clone());
+    claimed.then_some(root)
+}
+
+/// Call `changed` when a transcript under `root` moves, at most once per
+/// `SESSIONS_DEBOUNCE`.
+///
+/// The tick rate is what holds it to that. The debouncer delays each event by
+/// the timeout and hands over the expired ones on every tick, so while a
+/// session is writing there is something to hand over on each; left out, the
+/// tick is a quarter of the timeout. The last append of a burst is never lost
+/// to the limit: it waits for the next tick.
+fn watch_transcripts(
+    root: &Path,
+    changed: impl Fn() + Send + 'static,
+) -> notify::Result<Debouncer<RecommendedWatcher, RecommendedCache>> {
+    let mut debouncer = new_debouncer(
+        SESSIONS_DEBOUNCE,
+        Some(SESSIONS_DEBOUNCE),
+        move |result: notify_debouncer_full::DebounceEventResult| {
+            if let Ok(events) = result {
+                if events.iter().any(|event| is_transcript_change(&event.kind)) {
+                    changed();
+                }
+            }
+        },
+    )?;
+    debouncer.watch(root, RecursiveMode::Recursive)?;
+    Ok(debouncer)
 }
 
 /// The macOS menu bar.
@@ -399,6 +428,7 @@ pub fn run() {
             primary::clipboard_get,
             primary::clipboard_set,
             primary::clipboard_image,
+            primary::image_file,
             // sessions sidebar
             sessions::list_sessions,
             sessions::read_session_transcript,
@@ -440,9 +470,12 @@ pub fn run() {
             treewatch::watch_tree,
             workspace::discover_repos,
             workspace::search_files,
+            workspace::list_files,
             workspace::read_text_file,
             workspace::read_text_file_meta,
+            workspace::read_text_file_since,
             workspace::read_file_bytes,
+            workspace::stat_paths,
             workspace::open_in_default_app,
             workspace::write_text_file,
             workspace::home_dir,
@@ -470,6 +503,7 @@ pub fn run() {
             git::git_diff_file,
             git::git_branches,
             git::git_blame,
+            git::git_base_text,
             git::git_root,
             git::git_stage,
             git::git_unstage,
@@ -517,11 +551,13 @@ pub fn run() {
     // `Destroyed`, not `CloseRequested`: a close request can be vetoed, and
     // reaping a window's children before it is actually gone would empty a
     // window that stayed. Off the main thread, because both sweeps wait out a
-    // grace period per child and this runs while the other window is drawing.
+    // grace period and this runs while the other window is drawing.
     let builder = builder.on_window_event(|window, event| {
-        // Out of the control election from the first sign of closing: nothing
-        // vetoes a close today, and a call sent to a window on its way out
-        // would wait out the reply timeout for a listener that is gone.
+        // Out of the control election from the first sign of closing: a call
+        // sent to a window on its way out would wait out the reply timeout for
+        // a listener that is gone. The page can still veto the close, over
+        // unsaved files, and claims its place back when it does (`holdClose`
+        // in App.tsx); without that a window that stayed would run no schedule.
         if matches!(
             event,
             WindowEvent::CloseRequested { .. } | WindowEvent::Destroyed
@@ -562,9 +598,23 @@ pub fn run() {
             // The whole point of owning children in-process: when the window is
             // gone, so is every `claude` it started. Killing on Exit rather than
             // ExitRequested means a window closed by the WM is covered too.
+            //
+            // This is the one place the main thread waits for them, all together
+            // and with a bound: once it returns the process is gone, and with it
+            // every thread still ending a chat.
             if matches!(event, tauri::RunEvent::Exit) {
+                let deadline = Instant::now() + chats::EXIT_GRACE;
+                // Off the disk before the wait. The bridge goes on answering
+                // through it, and a launch in that second or two would be told
+                // it had raised the running window, and leave.
+                let permission: tauri::State<'_, Arc<permission::PermissionState>> = app.state();
+                if let Some(socket) = permission.socket_path() {
+                    let _ = std::fs::remove_file(socket);
+                }
                 let manager: tauri::State<'_, Arc<chats::ChatManager>> = app.state();
-                manager.kill_all();
+                manager.kill_all(deadline);
+                // The last window's own sweep, for its terminals.
+                app.state::<windows::Reaping>().wait_idle(deadline);
             }
         });
 }
@@ -599,5 +649,74 @@ mod tests {
         assert!(is_transcript_change(&EventKind::Remove(RemoveKind::File)));
         // Queue overflow arrives as `Other`: something moved, rescan to be safe.
         assert!(is_transcript_change(&EventKind::Other));
+    }
+
+    /// A directory of this test's own, by its real path, removed on drop.
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(name: &str) -> Self {
+            let dir =
+                std::env::temp_dir().join(format!("mangouste-lib-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            TempDir(dir.canonicalize().unwrap())
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn a_root_and_a_symlink_to_it_are_one_watch() {
+        let home = TempDir::new("one-watch");
+        let projects = home.0.join("projects");
+        let link = home.0.join("linked");
+        std::fs::create_dir(&projects).unwrap();
+        std::os::unix::fs::symlink(&projects, &link).unwrap();
+        assert_eq!(claim_root(&home.0.join("missing")), None);
+        assert_eq!(claim_root(&link), Some(projects.clone()));
+        assert_eq!(claim_root(&projects), None);
+        assert_eq!(claim_root(&link), None);
+    }
+
+    /// A turn appends without a pause. The debouncer's own default tick turned
+    /// that into a callback every quarter of the timeout.
+    #[test]
+    fn a_steady_writer_is_reported_once_a_period_and_to_the_end() {
+        use std::io::Write;
+        let root = TempDir::new("steady-writer");
+        let transcript = root.0.join("s1.jsonl");
+        std::fs::write(&transcript, "").unwrap();
+        let (tx, calls) = std::sync::mpsc::channel();
+        let watcher = watch_transcripts(&root.0, move || {
+            let _ = tx.send(Instant::now());
+        })
+        .unwrap();
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&transcript)
+            .unwrap();
+        let stop = Instant::now() + SESSIONS_DEBOUNCE * 3;
+        while Instant::now() < stop {
+            writeln!(file, "{{}}").unwrap();
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        writeln!(file, "{{}}").unwrap();
+        let last_append = Instant::now();
+        std::thread::sleep(SESSIONS_DEBOUNCE * 5 / 2);
+        drop(watcher);
+        let calls: Vec<Instant> = calls.try_iter().collect();
+        assert!(calls.len() >= 2, "{} calls", calls.len());
+        // Two thirds of a period: room for a busy machine, and still well over
+        // the quarter it used to be.
+        for pair in calls.windows(2) {
+            let gap = pair[1] - pair[0];
+            assert!(gap >= SESSIONS_DEBOUNCE * 2 / 3, "{gap:?} apart");
+        }
+        assert!(*calls.last().unwrap() > last_append);
     }
 }

@@ -217,6 +217,12 @@ pub fn projects_root() -> Option<PathBuf> {
     config_dir().map(|dir| dir.join("projects"))
 }
 
+/// The transcripts a process on `name` writes, whichever account is in effect
+/// by now. See `credentials_file_of`.
+pub(crate) fn projects_root_of(name: &str) -> Option<PathBuf> {
+    Layout::real().map(|layout| layout.dir_of(name).join("projects"))
+}
+
 /// The CLI's state file: `~/.claude.json` for `main`, `<dir>/.claude.json`
 /// for any other account — the CLI moves it inside the config dir when
 /// `CLAUDE_CONFIG_DIR` is set.
@@ -284,9 +290,13 @@ pub fn apply_pty(command: &mut portable_pty::CommandBuilder) {
 /// session written on one account and continued on another needs a copy there
 /// first. With `projects` shared between accounts (the `claude-acct` layout)
 /// it is already in place and nothing is copied. Otherwise the transcript and
-/// its sidecar directory (subagent logs, saved tool output) are copied once,
-/// into the same project directory name; the original is left alone, so the
-/// first account's history stays as it was.
+/// its sidecar directory (subagent logs, saved tool output) are copied into the
+/// same project directory name; the original is left alone, so the first
+/// account's history stays as it was.
+///
+/// Until the session comes back to it: the copy has the turns made since, and
+/// the original resumed as it is would have no memory of them. So a copy that
+/// carries on from exactly what this account holds replaces it.
 ///
 /// Best effort: a failed copy leaves the resume to start fresh under the same
 /// id, which is what it did before this existed.
@@ -302,35 +312,95 @@ fn carry_in(layout: &Layout, name: &str, session_id: &str) -> Option<PathBuf> {
     }
     let file = format!("{session_id}.jsonl");
     let target_root = layout.dir_of(name).join("projects");
-    if let Some((found, _)) = find_transcript(&target_root, &file) {
-        return Some(found);
-    }
-    for other in layout.names() {
+    let elsewhere = layout.names().into_iter().filter_map(|other| {
         let root = layout.dir_of(&other).join("projects");
         if other == name || same_dir(&root, &target_root) {
-            continue;
-        }
-        let Some((source, project)) = find_transcript(&root, &file) else {
-            continue;
-        };
-        let dest_dir = target_root.join(project);
-        std::fs::create_dir_all(&dest_dir).ok()?;
-        let dest = dest_dir.join(&file);
-        // Copied beside and renamed over. A copy cut short (a full disk, the
-        // app killed) must not leave half a transcript under the real name:
-        // the next carry would find it there and call the session carried.
-        let partial = dest_dir.join(format!("{file}.tmp"));
-        if std::fs::copy(&source, &partial).is_err() || std::fs::rename(&partial, &dest).is_err() {
-            let _ = std::fs::remove_file(&partial);
             return None;
         }
-        let sidecar = source.with_extension("");
-        if sidecar.is_dir() {
-            let _ = copy_tree(&sidecar, &dest_dir.join(session_id));
+        find_transcript(&root, &file)
+    });
+    if let Some((found, _)) = find_transcript(&target_root, &file) {
+        if let Some(newer) = continuation_of(&found, elsewhere.map(|(copy, _)| copy)) {
+            // A copy that fails leaves this account's own, which still resumes.
+            let _ = copy_session(&newer, found.parent()?, session_id);
         }
-        return Some(dest);
+        return Some(found);
     }
-    None
+    // The longest, for a session that has already been through a third account.
+    let (source, project) = elsewhere.max_by_key(|(copy, _)| size_of(copy))?;
+    let dest_dir = target_root.join(project);
+    std::fs::create_dir_all(&dest_dir).ok()?;
+    copy_session(&source, &dest_dir, session_id)
+}
+
+/// The longest of `copies` that starts with all of `held` and goes on from it.
+///
+/// One that is longer without starting that way is another history of the same
+/// session, and taking it would lose the turns only `held` has: it is left, and
+/// said. Sizes first, so the usual case reads neither file.
+fn continuation_of(held: &Path, copies: impl Iterator<Item = PathBuf>) -> Option<PathBuf> {
+    let mut longer: Vec<(u64, PathBuf)> = copies
+        .map(|copy| (size_of(&copy), copy))
+        .filter(|(len, _)| *len > size_of(held))
+        .collect();
+    longer.sort_by_key(|(len, _)| std::cmp::Reverse(*len));
+    longer.into_iter().map(|(_, copy)| copy).find(|copy| {
+        let continues = starts_with(copy, held).unwrap_or(false);
+        if !continues {
+            eprintln!(
+                "{} is not a continuation of {}; keeping the latter",
+                copy.display(),
+                held.display()
+            );
+        }
+        continues
+    })
+}
+
+fn size_of(path: &Path) -> u64 {
+    path.metadata().map(|m| m.len()).unwrap_or(0)
+}
+
+/// Whether `file` begins with every byte of `prefix`. Read in step rather than
+/// whole: a long session's transcript runs to hundreds of megabytes.
+fn starts_with(file: &Path, prefix: &Path) -> std::io::Result<bool> {
+    use std::io::{BufRead, BufReader, Read};
+    let mut file = BufReader::new(std::fs::File::open(file)?);
+    let mut prefix = BufReader::new(std::fs::File::open(prefix)?);
+    let mut buf = Vec::new();
+    loop {
+        let expected = prefix.fill_buf()?;
+        let len = expected.len();
+        if len == 0 {
+            return Ok(true);
+        }
+        buf.resize(len, 0);
+        match file.read_exact(&mut buf) {
+            Ok(()) if buf == expected => prefix.consume(len),
+            Ok(()) => return Ok(false),
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(false),
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Copy a transcript and its sidecar directory into the project `dest_dir`.
+fn copy_session(source: &Path, dest_dir: &Path, session_id: &str) -> Option<PathBuf> {
+    let file = format!("{session_id}.jsonl");
+    let dest = dest_dir.join(&file);
+    // Copied beside and renamed over. A copy cut short (a full disk, the
+    // app killed) must not leave half a transcript under the real name:
+    // the next carry would find it there and call the session carried.
+    let partial = dest_dir.join(format!("{file}.tmp"));
+    if std::fs::copy(source, &partial).is_err() || std::fs::rename(&partial, &dest).is_err() {
+        let _ = std::fs::remove_file(&partial);
+        return None;
+    }
+    let sidecar = source.with_extension("");
+    if sidecar.is_dir() {
+        let _ = copy_tree(&sidecar, &dest_dir.join(session_id));
+    }
+    Some(dest)
 }
 
 /// `<root>/<project>/<file>`, and the project directory's name.
@@ -495,9 +565,17 @@ fn add_in(layout: &Layout, name: &str) -> Result<PathBuf, String> {
     if dir.symlink_metadata().is_ok() {
         return Err(format!("{} already exists", dir.display()));
     }
+    let main = layout.main_dir();
+    // Made here when main has none yet, on a machine where it has never been
+    // used: skipped below, the new account would keep transcripts of its own
+    // for good, and a session moved between the two would live in two files.
+    let projects = main.join("projects");
+    if !projects.exists() {
+        std::fs::create_dir_all(&projects).map_err(|e| e.to_string())?;
+        set_mode(&projects, 0o700);
+    }
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     set_mode(&dir, 0o700);
-    let main = layout.main_dir();
     for item in SHARED {
         let source = main.join(item);
         if source.exists() {
@@ -920,6 +998,17 @@ mod tests {
         assert!(add_in(&layout, "../x").is_err());
     }
 
+    /// Main never run on this machine. An account without the link keeps its
+    /// transcripts apart from main's for good.
+    #[test]
+    fn add_links_projects_even_when_main_has_none() {
+        let (_home, layout) = layout("add_links_projects");
+        let dir = add_in(&layout, "work").unwrap();
+        let projects = layout.main_dir().join("projects");
+        assert!(projects.is_dir());
+        assert_eq!(std::fs::read_link(dir.join("projects")).unwrap(), projects);
+    }
+
     #[test]
     fn remove_refuses_main_and_the_current_one_and_keeps_link_targets() {
         let (_home, layout) = layout("remove_refuses");
@@ -954,6 +1043,85 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&expected).unwrap(), "{}\n{}\n");
         assert_eq!(carry_in(&layout, "work", "missing"), None);
         assert_eq!(carry_in(&layout, "work", "../s1"), None);
+    }
+
+    /// main to work and back: work's copy has the turns main never saw.
+    #[test]
+    fn carry_back_takes_the_longer_copy() {
+        let (_home, layout) = layout("carry_back");
+        let main = layout.main_dir().join("projects").join("-repo");
+        std::fs::create_dir_all(&main).unwrap();
+        std::fs::write(main.join("s1.jsonl"), "{\"n\":1}\n").unwrap();
+        add(&layout, "work");
+        let work = carry_in(&layout, "work", "s1").unwrap();
+        std::fs::write(&work, "{\"n\":1}\n{\"n\":2}\n").unwrap();
+        let log = work.with_extension("").join("subagents");
+        std::fs::create_dir_all(&log).unwrap();
+        std::fs::write(log.join("a.jsonl"), "").unwrap();
+
+        assert_eq!(carry_in(&layout, "main", "s1"), Some(main.join("s1.jsonl")));
+
+        assert_eq!(
+            std::fs::read_to_string(main.join("s1.jsonl")).unwrap(),
+            "{\"n\":1}\n{\"n\":2}\n"
+        );
+        assert!(main.join("s1/subagents/a.jsonl").is_file());
+        assert!(!main.join("s1.jsonl.tmp").exists());
+    }
+
+    /// main to work to client: the first account found is main, whose copy is
+    /// the oldest of the two.
+    #[test]
+    fn carry_to_a_third_account_takes_the_longest_copy() {
+        let (_home, layout) = layout("carry_third");
+        let main = layout.main_dir().join("projects").join("-repo");
+        std::fs::create_dir_all(&main).unwrap();
+        std::fs::write(main.join("s1.jsonl"), "{\"n\":1}\n").unwrap();
+        add(&layout, "work");
+        add(&layout, "client");
+        let work = carry_in(&layout, "work", "s1").unwrap();
+        std::fs::write(&work, "{\"n\":1}\n{\"n\":2}\n").unwrap();
+
+        let client = carry_in(&layout, "client", "s1").unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(client).unwrap(),
+            "{\"n\":1}\n{\"n\":2}\n"
+        );
+    }
+
+    /// Both went on from the same start. Neither has the other's turns, so the
+    /// one the account already holds stays, even as the shorter of the two.
+    #[test]
+    fn carry_back_leaves_a_diverged_copy_alone() {
+        let (_home, layout) = layout("carry_diverged");
+        let main = layout.main_dir().join("projects").join("-repo");
+        std::fs::create_dir_all(&main).unwrap();
+        std::fs::write(main.join("s1.jsonl"), "{\"n\":1}\n").unwrap();
+        add(&layout, "work");
+        let work = carry_in(&layout, "work", "s1").unwrap();
+        std::fs::write(&work, "{\"n\":1}\n{\"n\":2}\n{\"n\":3}\n").unwrap();
+        std::fs::write(main.join("s1.jsonl"), "{\"n\":1}\n{\"n\":9}\n").unwrap();
+
+        assert_eq!(carry_in(&layout, "main", "s1"), Some(main.join("s1.jsonl")));
+
+        assert_eq!(
+            std::fs::read_to_string(main.join("s1.jsonl")).unwrap(),
+            "{\"n\":1}\n{\"n\":9}\n"
+        );
+    }
+
+    #[test]
+    fn a_prefix_is_compared_past_one_read() {
+        let dir = TempHome::new("starts_with");
+        let (long, short) = (dir.path().join("long"), dir.path().join("short"));
+        let text = "0123456789".repeat(5000);
+        std::fs::write(&short, &text).unwrap();
+        std::fs::write(&long, format!("{text}more")).unwrap();
+        assert!(starts_with(&long, &short).unwrap());
+        assert!(!starts_with(&short, &long).unwrap());
+        std::fs::write(&long, format!("{}x{text}", &text[1..])).unwrap();
+        assert!(!starts_with(&long, &short).unwrap());
     }
 
     /// A copy killed midway leaves half a transcript. Under the real name the

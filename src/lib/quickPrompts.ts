@@ -58,6 +58,12 @@ export interface QuickPrompt {
    * scheduling a prompt cannot, so it cannot hand its run a looser mode.
    */
   permissionMode?: PromptMode;
+  /**
+   * Kept on the list but not run by the clock. Only on a timed prompt, and
+   * only ever `true` when present: an absent one is what every prompt was
+   * before this existed. A click still runs it.
+   */
+  paused?: boolean;
 }
 
 /** The modes a prompt's session can be started in. */
@@ -76,13 +82,6 @@ export function groupOf(prompt: QuickPrompt): PromptGroup {
   return prompt.newSession ? "new" : "here";
 }
 
-/** One-offs as a to-do list: soonest first, so the order is the due date's. */
-export function laterByDue(prompts: readonly QuickPrompt[]): QuickPrompt[] {
-  return prompts
-    .filter((prompt) => groupOf(prompt) === "later")
-    .sort((a, b) => Date.parse(a.at!) - Date.parse(b.at!));
-}
-
 /** Runs on its own, from the schedule clock, rather than only on a click. */
 export function isTimed(prompt: Pick<QuickPrompt, "schedule" | "at">): boolean {
   return prompt.schedule !== null || prompt.at !== null;
@@ -93,9 +92,44 @@ export function isInstant(value: string): boolean {
   return value.trim() !== "" && !Number.isNaN(Date.parse(value));
 }
 
-/** One-off prompts whose time has come, oldest first. */
-export function dueOneOffs(prompts: readonly QuickPrompt[], now: Date): QuickPrompt[] {
+/**
+ * The prompt open in this window's editor with changes not saved yet.
+ *
+ * Module state because the two sides never meet: the editor is in the Prompts
+ * pane and the clock is in App. One slot, since the pane opens one editor at a
+ * time. Only this window's: the clock runs in one window, so an edit made in
+ * another does not hold the run.
+ */
+let held: string | null = null;
+
+/** Keep `id` from running while its editor has unsaved changes. */
+export function holdPrompt(id: string): void {
+  held = id;
+}
+
+/** Let `id` run again. Nothing to do when another prompt is held by now. */
+export function releasePrompt(id: string): void {
+  if (held === id) held = null;
+}
+
+export const heldPrompt = (): string | null => held;
+
+/**
+ * One-off prompts whose time has come, oldest first.
+ *
+ * All but `heldId`, the one being edited: running it would send the text that
+ * is being replaced and take the row, the editor and what was typed with it.
+ * Usually it was opened to push its time back. It is due again on the first
+ * tick after the edit is saved or dropped, late rather than never. A paused one
+ * waits the same way, until it is resumed.
+ */
+export function dueOneOffs(
+  prompts: readonly QuickPrompt[],
+  now: Date,
+  heldId: string | null = null,
+): QuickPrompt[] {
   return prompts
+    .filter((prompt) => prompt.id !== heldId && !prompt.paused)
     .filter((prompt) => prompt.schedule === null && prompt.at !== null)
     .filter((prompt) => Date.parse(prompt.at!) <= now.getTime())
     .sort((a, b) => Date.parse(a.at!) - Date.parse(b.at!));
@@ -198,6 +232,9 @@ export function cleanPrompts(value: unknown): QuickPrompt[] {
       ...(fresh && newSessionMode({ permissionMode: entry.permissionMode, session })
         ? { permissionMode: entry.permissionMode }
         : {}),
+      // Anything but `true` is running: a mangled flag must not be what quietly
+      // stops a schedule, and one that runs when it should not is at least seen.
+      ...((schedule || at) && entry.paused === true ? { paused: true } : {}),
     });
   }
   return prompts;
@@ -207,17 +244,31 @@ export function readPrompts(): QuickPrompt[] {
   return cleanPrompts(readJson<unknown>(PROMPTS_KEY, [], Array.isArray));
 }
 
-/** Prompt id to the minute (epoch minutes) its cron last fired. */
-export type FiredLedger = Readonly<Record<string, number>>;
+/**
+ * When a cron last fired: the epoch minute, and for a schedule that names its
+ * hours the local time it fired for. A bare number is an hourly schedule's, or
+ * an entry written before the local time was kept.
+ */
+export type FiredEntry = number | { minute: number; local: string };
+
+/** Prompt id to when its cron last fired. */
+export type FiredLedger = Readonly<Record<string, FiredEntry>>;
 
 const FIRED_KEY = KEYS.prefs.cronFired;
+
+function isFiredEntry(value: unknown): value is FiredEntry {
+  if (typeof value === "number") return true;
+  if (typeof value !== "object" || value === null) return false;
+  const entry = value as Record<string, unknown>;
+  return typeof entry.minute === "number" && typeof entry.local === "string";
+}
 
 function isLedger(value: unknown): value is FiredLedger {
   return (
     typeof value === "object" &&
     value !== null &&
     !Array.isArray(value) &&
-    Object.values(value).every((minute) => typeof minute === "number")
+    Object.values(value).every(isFiredEntry)
   );
 }
 
@@ -229,9 +280,18 @@ export function writeFired(ledger: FiredLedger): void {
   writeJson(FIRED_KEY, ledger);
 }
 
+/** The most any zone puts its clocks back by, in minutes. Nearly all use 60. */
+const CLOCK_BACK_MAX_MIN = 120;
+
 /**
  * Claim `minute` for prompt `id`: the ledger to write when it has not fired
  * yet in that minute, or null when it has.
+ *
+ * `local` is the local time as `YYYY-MM-DDTHH:MM`, given for a schedule that
+ * names its hours. When the clocks go back that hour comes round twice, an
+ * epoch hour apart, and the second pass is refused: its local time is one the
+ * prompt has already been past. Only this soon after, because a flight west
+ * also turns the clock back, and nine in the morning there is a new morning.
  *
  * Entries for prompts no longer in `liveIds` are dropped on the way, so a
  * deleted prompt does not keep its row forever.
@@ -241,10 +301,22 @@ export function claimMinute(
   id: string,
   minute: number,
   liveIds: ReadonlySet<string>,
+  local: string | null = null,
 ): FiredLedger | null {
-  if ((ledger[id] ?? -1) >= minute) return null;
+  const last = ledger[id];
+  const lastMinute = typeof last === "object" ? last.minute : (last ?? -1);
+  if (lastMinute >= minute) return null;
+  const lastLocal = typeof last === "object" ? last.local : null;
+  if (
+    local !== null &&
+    lastLocal !== null &&
+    local <= lastLocal &&
+    minute - lastMinute <= CLOCK_BACK_MAX_MIN
+  ) {
+    return null;
+  }
   const kept = Object.fromEntries(Object.entries(ledger).filter(([key]) => liveIds.has(key)));
-  return { ...kept, [id]: minute };
+  return { ...kept, [id]: local === null ? minute : { minute, local } };
 }
 
 export function writePrompts(prompts: readonly QuickPrompt[]): void {
@@ -276,6 +348,9 @@ export function normaliseDraft(draft: QuickPromptDraft): QuickPromptDraft | null
     // Kept through an edit, so the session that made it can still cancel it.
     origin: draft.origin ?? null,
     ...(newSession && newSessionMode(draft) ? { permissionMode: draft.permissionMode } : {}),
+    // Through an edit too: fixing the text of a paused prompt is not a request
+    // to start it again.
+    ...(timed && draft.paused ? { paused: true } : {}),
   };
 }
 
@@ -312,6 +387,24 @@ export function updatePrompt(
 
 export function removePrompt(prompts: readonly QuickPrompt[], id: string): QuickPrompt[] {
   return prompts.filter((prompt) => prompt.id !== id);
+}
+
+/**
+ * Pause or resume the timed prompts in `ids`.
+ *
+ * Untimed ones are left as they are, so a repo's whole list can be handed over.
+ * The flag is dropped on resume, not set to false: see `QuickPrompt.paused`.
+ */
+export function setPaused(
+  prompts: readonly QuickPrompt[],
+  ids: ReadonlySet<string>,
+  paused: boolean,
+): QuickPrompt[] {
+  return prompts.map((prompt) => {
+    if (!ids.has(prompt.id) || !isTimed(prompt)) return prompt;
+    const { paused: _, ...running } = prompt;
+    return paused ? { ...running, paused: true } : running;
+  });
 }
 
 /**
@@ -387,9 +480,11 @@ export const DIRECT_KEEP = 20;
  * prompt to, so text a model wrote would run on the app-wide mode — bypass,
  * possibly — after one click. A copy of such a prompt starts on `default`
  * instead, picked in the editor where the user can see it and loosen it.
+ *
+ * A copy of a paused prompt is not paused: it is being made to run.
  */
 export function duplicateDraft(prompt: QuickPrompt): QuickPromptDraft {
-  const { id: _, ...rest } = prompt;
+  const { id: _, paused: __, ...rest } = prompt;
   const clamped = prompt.origin !== null && !prompt.permissionMode;
   return {
     ...rest,

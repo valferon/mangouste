@@ -224,7 +224,7 @@ export function TerminalPane({
       if (saidDead || disposed) return;
       saidDead = true;
       term.write(
-        "\r\n\x1b[31m[shell is gone — press Enter to start a new one]\x1b[0m\r\n",
+        "\r\n\x1b[31m[shell is gone, press Enter to start a new one]\x1b[0m\r\n",
       );
     };
     /**
@@ -415,7 +415,7 @@ export function TerminalPane({
     });
     const markExited = () => {
       deadRef.current = true;
-      term.write("\r\n\x1b[90m[process exited — press Enter for a new shell]\x1b[0m\r\n");
+      term.write("\r\n\x1b[90m[process exited, press Enter for a new shell]\x1b[0m\r\n");
     };
     const exitSubscription = onPtyExit((event) => {
       if (event.id !== id || disposed) return;

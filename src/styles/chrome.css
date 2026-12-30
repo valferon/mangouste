@@ -1,0 +1,154 @@
+/* ---------- chrome ----------
+   The frame round the work: title bar, rails, headers and tabs. It sits on the
+   panel colour and the work on the editor's, so the two read apart in a light
+   theme whose palette gives everything else the same white. */
+
+.titlebar,
+.activity-bar,
+.sidebar,
+.pane-header,
+.terminal-bar,
+.tab-strip,
+.tab-strip[data-row="view"] {
+  background: var(--surface-chrome);
+}
+
+.activity-item[data-active="true"] {
+  background: var(--press-tint);
+}
+
+.repo-row {
+  border-top: none;
+  border-bottom: none;
+  background: var(--surface-chrome);
+}
+
+.repo-row:hover {
+  background: color-mix(in srgb, var(--surface-chrome) 93%, var(--fg));
+}
+
+/* ---------- title bar ---------- */
+
+.repo-button {
+  height: 24px;
+  border-radius: var(--radius-md);
+}
+
+/* ---------- tabs ---------- */
+
+.tab,
+.tab-strip[data-row="view"] .tab {
+  position: relative;
+  gap: var(--space-2);
+  padding: 0 var(--space-2) 0 10px;
+  border-right: 1px solid var(--border-subtle);
+  transition:
+    background var(--ease),
+    color var(--ease);
+}
+
+.tab:hover:not([data-active="true"]) {
+  background: var(--hover-tint);
+  color: var(--fg);
+}
+
+.tab[data-active="true"],
+.tab-strip[data-row="view"] .tab[data-active="true"]:not([data-drop]) {
+  background: var(--surface-content);
+}
+
+.tab-glyph {
+  flex-basis: 14px;
+  width: 14px;
+  font-size: 13px;
+}
+
+/* One slot for two things: what is unsaved, and the way to close it. The dot
+   gives way to the cross under the pointer, so the tab never changes width. */
+.tab .close {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  border-radius: var(--radius-sm);
+  font-size: 11px;
+  opacity: 0;
+}
+
+.tab[data-active="true"] .close,
+.tab:hover .close {
+  opacity: 0.75;
+}
+
+.tab .close:hover {
+  background: var(--press-tint);
+  opacity: 1;
+}
+
+.tab[data-dirty="true"] .close {
+  opacity: 1;
+}
+
+.tab[data-dirty="true"] .close::before {
+  width: 8px;
+  height: 8px;
+  border-radius: var(--radius-full);
+  background: var(--fg);
+  content: "";
+}
+
+.tab[data-dirty="true"] .close svg,
+.tab[data-dirty="true"]:hover .close::before {
+  display: none;
+}
+
+.tab[data-dirty="true"]:hover .close svg {
+  display: block;
+}
+
+.tab-new {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: none;
+  border-radius: var(--radius-sm);
+}
+
+/* ---------- status panel ---------- */
+
+.usage-track {
+  height: 6px;
+  border-radius: var(--radius-full);
+}
+
+.usage-off {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding: var(--space-1) 10px var(--space-2);
+  color: var(--fg-dim);
+  font-size: var(--text-xs);
+}
+
+.fact-grid {
+  gap: 3px var(--space-3);
+}
+
+/* A prompt half written in the sidebar, while the sidebar shows something else:
+   the same dot an unsaved file's tab has. */
+.activity-item[data-dirty="true"]::after {
+  content: "";
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: 6px;
+  height: 6px;
+  border-radius: var(--radius-full);
+  background: var(--accent);
+}

@@ -27,6 +27,8 @@ import {
   onClaudeStderr,
   onClaudeToolActivity,
   homeDir,
+  imageFile,
+  statPaths,
   readSessionTranscript,
   readSessionWindow,
   searchFiles,
@@ -61,11 +63,21 @@ import {
   type ComposerTrigger,
   type NativeCommand,
 } from "../lib/slashCommands";
-import { resolvePath } from "../lib/paths";
+import { baseName, resolvePath } from "../lib/paths";
+import { insertMentions, isImagePath, mentionFor, partitionDrop } from "../lib/dropFiles";
+import { dropRegistry, DROP_ATTR, PATH_MIME, splitDrop } from "../lib/dropTargets";
+import { modeLabel, nextMode } from "../lib/permissionModes";
+import { composerSend, holding, removeSent } from "../lib/attachments";
+import { EDITABLE, escapeInterrupts } from "../lib/escapeInterrupt";
+import { createLinkActions, type LinkOpeners } from "../lib/linkActions";
+import { sendDirectTurns, shareInFlight } from "../lib/directTurns";
+import { keepIfSame, trimItems, type ItemBudget } from "../lib/trimItems";
+import { ComposerBar } from "./ComposerBar";
 import { Activity } from "./Activity";
 import { ComposerMenu, type ComposerMenuItem } from "./ComposerMenu";
 import { ControlPanel } from "./ControlPanels";
 import { Markdown } from "./Markdown";
+import { LinkContext, LinkedText, refreshPathLinks, type LinkActions } from "./LinkedText";
 import { DiffView, ToolDiff, toolDiffLines } from "./Viewer";
 import { highlightCode, highlightLines, languageForPath, TOOL_HIGHLIGHT_MAX } from "../lib/highlight";
 import { revealer } from "../lib/reveal";
@@ -79,7 +91,6 @@ import {
 } from "../lib/toolOutput";
 import { cliDebugEnabled, logDebug } from "../lib/debugLog";
 import {
-  FEEDBACK_LEVELS,
   FEEDBACK_ARGS,
   opensTools,
   showsSubagents,
@@ -87,7 +98,6 @@ import {
   type FeedbackLevel,
 } from "../lib/feedback";
 import {
-  EFFORT_LEVELS,
   effortArgs,
   effortOutcome,
   liveEffortSetting,
@@ -158,7 +168,7 @@ interface ChatPaneProps {
    *
    * Distinct from `visible` — that means "on screen now", this means "has never
    * been shown". Restored tabs all mount at boot, and a warm mount costs a
-   * `claude` process and a 400-record transcript read each; eight restored tabs
+   * `claude` process and a transcript read each; eight restored tabs
    * must not spawn eight CLIs before the first click. Both costs are paid on
    * first activation instead.
    */
@@ -180,6 +190,13 @@ interface ChatPaneProps {
   anchor: ChatAnchor | null;
   onSessionId: (sessionId: string) => void;
   onOpenFile: (path: string) => void;
+  /**
+   * A path link clicked in the transcript, already absolute: the file, at the
+   * line the text named. Falls back to `onOpenFile` when absent.
+   */
+  onOpenFileAt?: (path: string, line: number | null, column: number | null) => void;
+  /** A folder link clicked in the transcript, already absolute. */
+  onRevealDir?: (path: string) => void;
   /**
    * Technical state of the transport, for the status bar.
    *
@@ -223,6 +240,13 @@ interface ChatPaneProps {
   pasteRequest?: PasteRequest | null;
   /** Turns to send without touching the composer, served once each by token. */
   directRequests?: DirectRequest[];
+  /**
+   * The composer went from empty to holding something, or back.
+   *
+   * Under this pane's `chatId`. Images count, and so does one still being read.
+   * A pane that unmounts with a draft reports it gone, because it is.
+   */
+  onHasDraft?: (id: string, hasDraft: boolean) => void;
   onStats: (stats: {
     sessionId: string | null;
     model: string | null;
@@ -325,8 +349,6 @@ interface PanelContext {
   onPermissionModeApplied: (mode: string) => void;
 }
 
-const PERMISSION_MODES = ["default", "acceptEdits", "plan", "bypassPermissions"] as const;
-
 /**
  * The one tool whose card fills its input in rather than guarding it.
  *
@@ -336,23 +358,6 @@ const PERMISSION_MODES = ["default", "acceptEdits", "plan", "bypassPermissions"]
  * means "here is what I picked". Every other tool gets the plain allow/deny.
  */
 const QUESTION_TOOL = "AskUserQuestion";
-
-/** Compact labels so all four modes fit the composer bar as one-click buttons. */
-const MODE_LABELS: Record<(typeof PERMISSION_MODES)[number], string> = {
-  default: "default",
-  acceptEdits: "edits",
-  plan: "plan",
-  bypassPermissions: "bypass",
-};
-
-/**
- * The strip's short name for a mode.
- *
- * Takes a plain string because the modes that arrive from the CLI are whatever
- * it sends, not our literal union — an unknown one is shown as it came rather
- * than swallowed.
- */
-const modeLabel = (mode: string): string => (MODE_LABELS as Record<string, string>)[mode] ?? mode;
 
 /**
  * CLI `--model` aliases, plus a sentinel for "don't pass the flag at all".
@@ -374,18 +379,17 @@ const modelArg = (alias: string): string | null =>
   alias === MODEL_DEFAULT ? null : (MODEL_IDS[alias] ?? alias);
 
 /**
- * Hover text for a model button: the exact model behind the alias.
+ * The exact model behind the alias, for beside its name.
  *
  * `live` is the id the stream reported, passed only for the alias the process
  * runs as, so it wins there. Other aliases fall back to what the CLI's
  * `initialize` catalog says they resolve to, then to a pinned id, and to the
  * bare alias before the catalog has arrived (a pane that never started).
  */
-function modelTitle(alias: string, options: readonly ModelOption[], live: string | null): string {
-  if (live) return `${alias} · ${live}`;
+function modelDetail(alias: string, options: readonly ModelOption[], live: string | null): string {
+  if (live) return live;
   const option = options.find((o) => o.value === alias);
-  if (!option) return MODEL_IDS[alias] ? `${alias} · ${MODEL_IDS[alias]}` : alias;
-  return option.resolvedModel ? `${option.displayName} · ${option.resolvedModel}` : option.displayName;
+  return option?.resolvedModel ?? option?.displayName ?? MODEL_IDS[alias] ?? "";
 }
 
 /** Sent after a respawn cut a turn short, so the session finishes what it started. */
@@ -393,8 +397,10 @@ const RESUME_AFTER_RESTART =
   "The session was restarted to apply a settings change, which interrupted your last turn. Carry on from where you left off.";
 
 /// Conversational entries loaded when resuming. Transcripts reach thousands of
-/// records, and only the recent tail is worth rendering.
-const HISTORY_LIMIT = 400;
+/// records, and only the recent tail is worth rendering. The backend counts
+/// turns and tool results only, not the CLI's bookkeeping lines, so this is
+/// close to the number of rows a resume puts on screen, in every open pane.
+const HISTORY_LIMIT = 250;
 
 /**
  * Records rendered either side of an anchored record, and the step a "load
@@ -434,7 +440,7 @@ interface AnchoredView {
 }
 
 /**
- * Hard cap on rendered items.
+ * Hard cap on the conversation's own items.
  *
  * The list is not virtualized, so every append re-reconciles the whole thing.
  * An unbounded transcript is also what let a runaway render loop accumulate
@@ -443,11 +449,23 @@ interface AnchoredView {
 const MAX_ITEMS = 1500;
 
 /**
+ * Forwarded subagent frames kept beside them, on a cap of their own so a
+ * fan-out cannot push the conversation out. Half as many: at `verbose` these
+ * are rows too, and at `normal` they are only kept in case the level is raised.
+ */
+const MAX_SUBAGENT_ITEMS = 750;
+
+const ITEM_BUDGET: ItemBudget = { main: MAX_ITEMS, subagent: MAX_SUBAGENT_ITEMS };
+
+/**
  * Live tool results kept per pane. Twice the row cap: results outlive the rows
  * they belong to once `items` is trimmed, and without a bound of their own a
  * long unattended session held every file read and bash dump it ever saw.
  */
 const MAX_TOOL_RESULTS = MAX_ITEMS * 2;
+
+/** The same for the results of subagents' own calls. */
+const MAX_SUBAGENT_RESULTS = MAX_SUBAGENT_ITEMS * 2;
 
 /** Scroll is pinned to the bottom while the user is within this many pixels of it. */
 const STICKY_THRESHOLD_PX = 120;
@@ -1030,7 +1048,7 @@ const ToolOutput = memo(function ToolOutput({
     default:
       return (
         <pre className="selectable">
-          {view.text || "(no output)"}
+          {view.text ? <LinkedText text={view.text} /> : "(no output)"}
           {view.trailer !== null && <span className="io-meta">{"\n" + view.trailer}</span>}
         </pre>
       );
@@ -1058,7 +1076,7 @@ const ToolBlock = memo(function ToolBlock({
   // thinking fold in that the dial wins over an earlier click, so raising the
   // level opens the rows you were already looking at — but opened a few per
   // frame, newest first, rather than all in one render. A live row waits one
-  // frame at most; a 400-row history fills in above the fold over a second or
+  // frame at most; a long history fills in above the fold over a second or
   // so with the app still answering. Lowering the level closes at once, which
   // is cheap.
   const [open, setOpen] = useState(false);
@@ -1537,7 +1555,13 @@ function toTimeline(
  */
 const UserMessage = memo(function UserMessage({ text }: { text: string }) {
   const echo = useMemo(() => parseCommandEcho(text), [text]);
-  if (!echo) return <div className="bubble-user text">{text}</div>;
+  if (!echo) {
+    return (
+      <div className="bubble-user text">
+        <LinkedText text={text} />
+      </div>
+    );
+  }
   return (
     <div className="bubble-user">
       {echo.name && (
@@ -1546,15 +1570,19 @@ const UserMessage = memo(function UserMessage({ text }: { text: string }) {
           {echo.args && <span className="command-args">{echo.args}</span>}
         </div>
       )}
-      {echo.rest && <div className="text">{echo.rest}</div>}
+      {echo.rest && (
+        <div className="text">
+          <LinkedText text={echo.rest} />
+        </div>
+      )}
       {echo.stdout.map((chunk, index) => (
         <pre className="command-output selectable" key={`out-${index}`}>
-          {chunk}
+          <LinkedText text={chunk} />
         </pre>
       ))}
       {echo.stderr.map((chunk, index) => (
         <pre className="command-output selectable" data-error="true" key={`err-${index}`}>
-          {chunk}
+          <LinkedText text={chunk} />
         </pre>
       ))}
     </div>
@@ -1839,7 +1867,7 @@ const Timeline = memo(function Timeline({
                     disabled={!noticeActionsReady}
                     title={
                       noticeActionsReady
-                        ? "Restart this session — it resumes the same session id, so the transcript stays"
+                        ? "Restart this session. It resumes the same session id, so the transcript stays"
                         : "Finish or stop the current turn first"
                     }
                     onClick={() => onNoticeAction(entry.action as NoticeAction)}
@@ -1860,7 +1888,7 @@ const Timeline = memo(function Timeline({
                   {entry.isError
                     ? "error"
                     : entry.superseded
-                      ? "paused — waiting on background work"
+                      ? "paused, waiting on background work"
                       : "turn complete"}
                 </span>
                 {entry.origin && <span>resumed by {entry.origin}</span>}
@@ -1896,6 +1924,8 @@ export const ChatPane = memo(function ChatPane({
   anchor,
   onSessionId,
   onOpenFile: onOpenAbsolute,
+  onOpenFileAt,
+  onRevealDir,
   onSystemMessage,
   onPhase,
   onStatus,
@@ -1910,6 +1940,7 @@ export const ChatPane = memo(function ChatPane({
   initialDraft,
   pasteRequest = null,
   directRequests = NO_DIRECT,
+  onHasDraft,
   fork = false,
 }: ChatPaneProps) {
   const menu = useMenu();
@@ -1933,14 +1964,39 @@ export const ChatPane = memo(function ChatPane({
   useEffect(() => {
     void homeDir().then(setHome).catch(() => {});
   }, []);
+  /**
+   * App's openers, read when a link is clicked. They change on every repo
+   * switch, and anything memoised on them re-renders every message here.
+   */
+  const openersRef = useRef<LinkOpeners>({ openAbsolute: onOpenAbsolute });
+  useEffect(() => {
+    openersRef.current = {
+      openAbsolute: onOpenAbsolute,
+      openFileAt: onOpenFileAt,
+      revealDir: onRevealDir,
+    };
+  }, [onOpenAbsolute, onOpenFileAt, onRevealDir]);
   const onOpenFile = useCallback(
-    (path: string) => onOpenAbsolute(resolvePath(cwd, path, home)),
-    [cwd, home, onOpenAbsolute],
+    (path: string) => openersRef.current.openAbsolute(resolvePath(cwd, path, home)),
+    [cwd, home],
+  );
+  // What the transcript's links resolve against and report to. Until the home
+  // folder is known a `~/` path resolves to nothing useful, so links wait for it
+  // rather than stat a wrong path and cache the miss.
+  const linkActions = useMemo<LinkActions | null>(
+    () => (home === null ? null : createLinkActions(cwd, home, openersRef)),
+    [cwd, home],
   );
   const [items, setItems] = useState<ChatItem[]>([]);
   const [toolResults, setToolResults] = useState<Record<string, { text: string; isError: boolean }>>(
     {},
   );
+  /**
+   * What subagents' own calls returned, apart from the conversation's results.
+   * They have their own cap, and a level that hides subagents does not
+   * re-render the log for them.
+   */
+  const [subagentResults, setSubagentResults] = useState<typeof toolResults>({});
   /**
    * The log is showing a window around one record rather than the tail.
    *
@@ -1954,10 +2010,20 @@ export const ChatPane = memo(function ChatPane({
   const [draft, setDraft] = useState(initialDraft ?? "");
   /** Images pasted into the composer, sent as content blocks alongside the text. */
   const [attachments, setAttachments] = useState<PendingImage[]>([]);
+  /** Drops and pastes still being read into `attachments`; Send waits for them. */
+  const [imageReads, setImageReads] = useState(0);
+  const countReads = useCallback((delta: number) => setImageReads((reads) => reads + delta), []);
   const [running, setRunning] = useState(false);
   /** Read by a restart to know whether a turn needs picking back up after. */
   const runningRef = useRef(false);
   runningRef.current = running;
+  // A turn that ended may have created the files its text named while they
+  // did not exist yet; those mentions are plain text until asked again.
+  const wasRunning = useRef(false);
+  useEffect(() => {
+    if (wasRunning.current && !running) refreshPathLinks();
+    wasRunning.current = running;
+  }, [running]);
   /**
    * The last turn stopped without closing: ESC, an API error, a dead stream.
    *
@@ -2108,6 +2174,11 @@ export const ChatPane = memo(function ChatPane({
   const [catalog, setCatalog] = useState<InitializeResult | null>(null);
   /** Caret offset in the composer, which is what decides whether a menu opens. */
   const [caret, setCaret] = useState(0);
+  /** Mirrors for a drop, whose stat resolves after renders this closure missed. */
+  const draftRef = useRef(draft);
+  draftRef.current = draft;
+  const caretRef = useRef(caret);
+  caretRef.current = caret;
   /** Highlighted row in the autocomplete popup. */
   const [menuCursor, setMenuCursor] = useState(0);
   /** Results for an `@` mention, from mangouste's own file index. */
@@ -2150,6 +2221,7 @@ export const ChatPane = memo(function ChatPane({
    * rendered twice, with colliding React keys.
    */
   const startGenerationRef = useRef(0);
+  const paneRef = useRef<HTMLDivElement>(null);
   const logRef = useRef<HTMLDivElement>(null);
   /** The log's content, sized by what is in it; the thing the scroll pin watches. */
   const bodyRef = useRef<HTMLDivElement>(null);
@@ -2199,7 +2271,7 @@ export const ChatPane = memo(function ChatPane({
    * older backend that does not report it, which leaves the check off.
    */
   const spawnedAccountRef = useRef<string | null>(null);
-  /** A move to another account is in flight; a second send waits it out. */
+  /** A typed send is waiting on the account check; a second Enter is ignored. */
   const followingAccountRef = useRef(false);
   /** Read at spawn time, so a pane warming up honours a request made while cold. */
   const anchorRef = useRef(anchor);
@@ -2210,6 +2282,9 @@ export const ChatPane = memo(function ChatPane({
   /** Latest callbacks, so the frame handler and its subscriptions stay stable. */
   const onSessionIdRef = useRef(onSessionId);
   const onSystemMessageRef = useRef(onSystemMessage);
+  const onHasDraftRef = useRef(onHasDraft);
+  /** Read by a pass over the direct requests, which can outlast this render. */
+  const directRequestsRef = useRef(directRequests);
   useEffect(() => {
     resumeRef.current = resume;
     resumeFileRef.current = resumeFile;
@@ -2218,7 +2293,15 @@ export const ChatPane = memo(function ChatPane({
     anchoredRef.current = anchored;
     onSessionIdRef.current = onSessionId;
     onSystemMessageRef.current = onSystemMessage;
+    onHasDraftRef.current = onHasDraft;
+    directRequestsRef.current = directRequests;
   });
+  const hasDraft = draft.trim() !== "" || attachments.length > 0 || imageReads > 0;
+  useEffect(() => {
+    if (!hasDraft) return;
+    onHasDraftRef.current?.(chatId, true);
+    return () => onHasDraftRef.current?.(chatId, false);
+  }, [chatId, hasDraft]);
   /*
    * The mount-time snapshot in permissionModeRef/modelAliasRef is fine for a
    * warm pane — it spawns immediately. A cold pane can sit for minutes while a
@@ -2251,8 +2334,7 @@ export const ChatPane = memo(function ChatPane({
     setItems((current) => {
       // Stamped here rather than at each call site, so a new kind of live item
       // cannot forget to. An item that already knows its own time keeps it.
-      const next = [...current, { atMs: Date.now(), ...item }];
-      return next.length > MAX_ITEMS ? next.slice(next.length - MAX_ITEMS) : next;
+      return trimItems([...current, { atMs: Date.now(), ...item }], ITEM_BUDGET);
     });
   }, []);
 
@@ -2424,8 +2506,13 @@ export const ChatPane = memo(function ChatPane({
    */
   const spawn = useCallback(
     async (mode: "attach" | "restart") => {
+    // A restart that cuts a turn off reads the transcript once the old process
+    // has left: until then it is still writing the end of that turn, and the
+    // marker that says it was interrupted comes last of all.
+    const cutsTurn = mode === "restart" && runningRef.current;
     setItems([]);
     setToolResults({});
+    setSubagentResults({});
     // A fresh process has no turn behind it, cut off or otherwise.
     setCutOff(false);
     // Nor a tool in flight. The outgoing instance is retired below, so the
@@ -2462,7 +2549,8 @@ export const ChatPane = memo(function ChatPane({
     // case where the pane has never been shown and the spawn is the first read.
     const request = anchorRef.current;
     setAnchored(null);
-    if (resumeFilePath) {
+    const readHistory = () => {
+      if (!resumeFilePath) return;
       if (request && request.offset !== null) {
         appliedAnchorRef.current = request.token;
         void loadHistory(generation, {
@@ -2473,7 +2561,8 @@ export const ChatPane = memo(function ChatPane({
       } else {
         void loadHistory(generation, null);
       }
-    }
+    };
+    if (!cutsTurn) readHistory();
 
     setPhase(resumeTarget ? "attaching" : "starting claude");
     const spawnMode = permissionModeRef.current;
@@ -2558,6 +2647,7 @@ export const ChatPane = memo(function ChatPane({
       });
     startRef.current = pending;
     await pending;
+    if (cutsTurn) readHistory();
     // `permissionMode` and `resume` are deliberately absent from the deps: both
     // are read through refs at spawn time, so changing them never tears down the
     // live process — the mode arms the next restart, and the resume write-back
@@ -2591,6 +2681,9 @@ export const ChatPane = memo(function ChatPane({
     void start();
     const pending = startRef.current;
     return () => {
+      // Whatever this start still has to say is for a pane that is gone. Closing
+      // the tab cancels a start that is waiting, and the refusal is no failure.
+      startGenerationRef.current += 1;
       // Detach, never kill. A pane unmounts for reasons that have nothing to do
       // with the user being finished — window close, a remount — and the backend
       // keeps the process running for all of them. Closing the tab is the one
@@ -2673,7 +2766,7 @@ export const ChatPane = memo(function ChatPane({
               appendItem({
                 kind: "notice",
                 key: nextKey(),
-                text: `permission mode: ${modeLabel(announced)} — changed by the session.`,
+                text: `permission mode: ${modeLabel(announced)}, changed by the session.`,
                 tone: "info",
               });
             }
@@ -2786,12 +2879,14 @@ export const ChatPane = memo(function ChatPane({
           const blocks = blocksOf(frame);
           const results = blocks.filter(isToolResult);
           // A subagent's own results are forwarded down the same pipe. They fill
-          // in the nested rows — same map, keyed by tool_use id — but they are
+          // in the nested rows, keyed by tool_use id like the rest, but they are
           // not this turn's news: clearing the spinner here would announce that
           // the main thread's tool had returned because someone else's did.
           if (typeof frame.parent_tool_use_id === "string") {
             if (results.length > 0) {
-              setToolResults((current) => mergeToolResults(current, results, MAX_TOOL_RESULTS));
+              setSubagentResults((current) =>
+                mergeToolResults(current, results, MAX_SUBAGENT_RESULTS),
+              );
             }
             return;
           }
@@ -3346,11 +3441,30 @@ export const ChatPane = memo(function ChatPane({
       tone: "info",
     });
   }, [spawn, appendItem]);
+  /** The one move a typed message and a scheduled one share when they overlap. */
+  const moveAccount = useMemo(() => shareInFlight(followAccount), [followAccount]);
+
+  /**
+   * A send asked for before it could go: the effect further down makes it once
+   * the process is up and every image is read.
+   */
+  const sendWhenReadyRef = useRef(false);
+  const sendState = composerSend({
+    alive,
+    text: draft,
+    attachments: attachments.length,
+    reading: imageReads,
+  });
 
   const send = useCallback(async () => {
     const text = draft.trim();
-    // An image with no caption is still a message worth sending.
-    if ((!text && attachments.length === 0) || !alive) return;
+    if (sendState === "nothing") return;
+    // Sent now it would go without the images still being read, and those would
+    // turn up in the composer afterwards, on the next message.
+    if (sendState === "wait") {
+      sendWhenReadyRef.current = true;
+      return;
+    }
 
     /*
      * A command mangouste answers itself never reaches the CLI.
@@ -3378,7 +3492,7 @@ export const ChatPane = memo(function ChatPane({
       if (followingAccountRef.current) return;
       followingAccountRef.current = true;
       try {
-        await followAccount();
+        await moveAccount();
       } finally {
         followingAccountRef.current = false;
       }
@@ -3391,9 +3505,9 @@ export const ChatPane = memo(function ChatPane({
     // while, and whatever was typed during it is still the person's.
     setDraft((current) => (current === draft ? "" : current));
     setCaret(0);
-    setAttachments((current) => (current === attachments ? [] : current));
+    setAttachments((current) => removeSent(current, attachments));
     await dispatchTurn(text, attachments);
-  }, [draft, attachments, alive, chatId, appendItem, setSticky, dispatchTurn, followAccount]);
+  }, [draft, attachments, sendState, chatId, appendItem, setSticky, dispatchTurn, moveAccount]);
 
   /*
    * A turn sent from outside the composer: a session's scheduled follow-up
@@ -3403,19 +3517,29 @@ export const ChatPane = memo(function ChatPane({
    *
    * What has been served is remembered by chat id, outside the pane: the list
    * outlives this mount, and a session reopened under the same id must not send
-   * the turns its previous pane already sent. See `servedRequests.ts`.
+   * the turns its previous pane already sent. See `servedRequests.ts`. Each is
+   * marked only as it goes: App drops a one-off schedule once it is served, so
+   * a turn marked early and then not sent would be lost.
    */
+  const directTurnsRef = useRef<Promise<void>>(Promise.resolve());
   useEffect(() => {
-    if (!alive) return;
-    const fresh = unserved(chatId, "direct", directRequests);
-    if (fresh.length === 0) return;
-    markServed(chatId, "direct", Math.max(...fresh.map((request) => request.token)));
+    if (!alive || unserved(chatId, "direct", directRequests).length === 0) return;
     // In order, one frame each, each written before the next is sent; the CLI
     // queues a turn that arrives while one runs.
-    void (async () => {
-      for (const request of fresh) await dispatchTurn(request.text, []);
-    })();
-  }, [alive, chatId, directRequests, dispatchTurn]);
+    const pass = () =>
+      sendDirectTurns({
+        pending: () => unserved(chatId, "direct", directRequestsRef.current),
+        running: () => runningRef.current,
+        alive: () => aliveRef.current,
+        move: moveAccount,
+        serve: (request) => markServed(chatId, "direct", request.token),
+        send: (request) => dispatchTurn(request.text, []),
+      });
+    // One pass at a time. This effect runs again while a pass is waiting on an
+    // account move (the restart, or another request), and what that pass has
+    // not marked yet must not go twice. A pass that finds nothing left is a no-op.
+    directTurnsRef.current = directTurnsRef.current.then(pass, pass);
+  }, [alive, chatId, directRequests, dispatchTurn, moveAccount]);
 
   /*
    * A prompt from the rail. It lands after whatever is already typed rather
@@ -3423,14 +3547,16 @@ export const ChatPane = memo(function ChatPane({
    * since `send` reads the draft it closed over. The send effect is declared
    * first on purpose: in the commit that pastes, it runs before the flag is
    * raised, so it is the next commit's `send`, with the new draft, that fires.
+   *
+   * An Enter pressed while images are being read comes through here too: `send`
+   * raises the flag again until the last one is in.
    */
-  const sendAfterPasteRef = useRef(false);
   useEffect(() => {
     // Held until the process is up, which for a session opened by the prompt
     // itself is a spawn away. Typing in the meantime cancels it (see onChange):
     // the send was for the prompt, not for whatever it has turned into.
-    if (!sendAfterPasteRef.current || !alive) return;
-    sendAfterPasteRef.current = false;
+    if (!sendWhenReadyRef.current || !alive) return;
+    sendWhenReadyRef.current = false;
     void send();
   }, [send, alive]);
   useEffect(() => {
@@ -3443,9 +3569,12 @@ export const ChatPane = memo(function ChatPane({
       setCaret(next.length);
       return next;
     });
-    sendAfterPasteRef.current = pasteRequest.submit;
+    sendWhenReadyRef.current = pasteRequest.submit;
     composerRef.current?.focus();
   }, [chatId, pasteRequest]);
+
+  /** Shift+Tab, as in the CLI. A ref: the picker it calls is made further down. */
+  const cycleModeRef = useRef<() => void>(() => {});
 
   const onKeyDown = useCallback(
     (event: React.KeyboardEvent<HTMLTextAreaElement>) => {
@@ -3480,9 +3609,143 @@ export const ChatPane = memo(function ChatPane({
       if (event.key === "Enter" && !event.shiftKey && !event.ctrlKey) {
         event.preventDefault();
         void send();
+        return;
+      }
+      // With another modifier held it is some other chord, the window manager's
+      // or the app's, and not a request to change what claude may do.
+      if (event.key === "Tab" && event.shiftKey && !event.ctrlKey && !event.altKey && !event.metaKey) {
+        event.preventDefault();
+        cycleModeRef.current();
       }
     },
     [menuOpen, menuItems.length, menuCursor, pickMenu, send],
+  );
+
+  /**
+   * Files dropped on this pane, from the desktop or the Explorer.
+   *
+   * Images attach the way a pasted screenshot does. Anything else goes in as an
+   * `@` mention at the caret, which the CLI resolves and reads itself, so a
+   * dropped log is a path in the draft and not its contents. A web link goes in
+   * beside them as its own text.
+   */
+  const takeDrop = useCallback(
+    async (files: string[], links: string[]) => {
+      let kinds: ("file" | "dir" | null)[];
+      try {
+        kinds = files.length > 0 ? await statPaths(files) : [];
+      } catch (error) {
+        onSystemMessageRef.current(`drop failed: ${error}`);
+        return;
+      }
+      const kindOf = new Map(files.map((path, index) => [path, kinds[index] ?? null]));
+      const plan = partitionDrop(files, (path) => kindOf.get(path) ?? null);
+      if (files.length > 0 && plan.images.length === 0 && plan.mentions.length === 0) {
+        const others = files.length > 1 ? ` and ${files.length - 1} more` : "";
+        onSystemMessageRef.current(`nothing to attach: ${baseName(files[0])}${others} not found`);
+      }
+      const inserts = [...plan.mentions.map(({ path, dir }) => mentionFor(path, cwd, dir)), ...links];
+      if (inserts.length > 0) {
+        const next = insertMentions(draftRef.current, caretRef.current, inserts);
+        // Ahead of the render, so a second drop before it lands builds on this one.
+        draftRef.current = next.draft;
+        caretRef.current = next.caret;
+        setDraft(next.draft);
+        setCaret(next.caret);
+        requestAnimationFrame(() => {
+          const element = composerRef.current;
+          if (!element) return;
+          element.focus();
+          element.setSelectionRange(next.caret, next.caret);
+        });
+      }
+      // One at a time: each decode holds a full-size bitmap, and fifty photos
+      // dropped at once must not hold fifty.
+      let attached = 0;
+      for (const path of plan.images) {
+        try {
+          const image = await imageFile(path);
+          setAttachments((current) => [...current, { id: `img-${sequenceRef.current++}`, ...image }]);
+          attached += 1;
+        } catch (error) {
+          onSystemMessageRef.current(`could not attach ${baseName(path)}: ${error}`);
+          // An Enter waiting on this image was for a message that had it.
+          sendWhenReadyRef.current = false;
+        }
+      }
+      if (inserts.length === 0 && attached > 0) composerRef.current?.focus();
+    },
+    [cwd],
+  );
+  const acceptDrop = useCallback(
+    (paths: string[]) => {
+      const { files, links } = splitDrop(paths);
+      const take = () => takeDrop(files, links);
+      // Counted from here and not from the first decode: Enter can land while
+      // the paths are still being looked up.
+      return files.some(isImagePath) ? holding(countReads, take) : take();
+    },
+    [takeDrop, countReads],
+  );
+  /** A drag carrying files is over this pane: draw the outline. */
+  const [dropHover, setDropHover] = useState(false);
+  useEffect(
+    () =>
+      dropRegistry.register(chatId, {
+        drop: (paths) => void acceptDrop(paths),
+        hover: setDropHover,
+      }),
+    [chatId, acceptDrop],
+  );
+  /**
+   * Explorer rows dragged in, which arrive as DOM drags rather than OS drops.
+   * Counted rather than flagged: every child the pointer crosses fires its own
+   * enter and leave, and WebKit gives the leave no related target to test.
+   */
+  const dragDepth = useRef(0);
+  // The enter/leave count only balances while the elements stay put. A row
+  // streamed away under the pointer takes its leave with it, so any drag
+  // ending anywhere in the window takes the outline down too.
+  useEffect(() => {
+    if (!dropHover) return;
+    const reset = () => {
+      dragDepth.current = 0;
+      setDropHover(false);
+    };
+    window.addEventListener("dragend", reset, true);
+    window.addEventListener("drop", reset, true);
+    return () => {
+      window.removeEventListener("dragend", reset, true);
+      window.removeEventListener("drop", reset, true);
+    };
+  }, [dropHover]);
+  const carriesPath = (event: React.DragEvent) => event.dataTransfer.types.includes(PATH_MIME);
+  const onDragEnter = useCallback((event: React.DragEvent) => {
+    if (!carriesPath(event)) return;
+    dragDepth.current += 1;
+    setDropHover(true);
+  }, []);
+  const onDragOver = useCallback((event: React.DragEvent) => {
+    if (!carriesPath(event)) return;
+    event.preventDefault();
+    event.dataTransfer.dropEffect = "copy";
+  }, []);
+  const onDragLeave = useCallback((event: React.DragEvent) => {
+    if (!carriesPath(event)) return;
+    dragDepth.current = Math.max(0, dragDepth.current - 1);
+    if (dragDepth.current === 0) setDropHover(false);
+  }, []);
+  const onDrop = useCallback(
+    (event: React.DragEvent) => {
+      if (!carriesPath(event)) return;
+      // Also keeps the composer from pasting the row's text/plain path itself.
+      event.preventDefault();
+      dragDepth.current = 0;
+      setDropHover(false);
+      const path = event.dataTransfer.getData(PATH_MIME);
+      if (path) void acceptDrop([path]);
+    },
+    [acceptDrop],
   );
 
   const onPaste = useCallback(async (event: React.ClipboardEvent<HTMLTextAreaElement>) => {
@@ -3499,16 +3762,22 @@ export const ChatPane = memo(function ChatPane({
     // the text of a text+image clipboard alongside the attached image.
     event.preventDefault();
     try {
-      const image = await clipboardImage();
-      if (!image) return;
-      setAttachments((current) => [
-        ...current,
-        { id: `img-${sequenceRef.current++}`, ...image },
-      ]);
-    } catch {
-      // Nothing usable on the clipboard; there was no text to paste either.
+      // Attached inside the hold: let go first, an Enter waiting on this image
+      // could go in the gap without it.
+      await holding(countReads, async () => {
+        const image = await clipboardImage();
+        if (!image) return;
+        setAttachments((current) => [
+          ...current,
+          { id: `img-${sequenceRef.current++}`, ...image },
+        ]);
+      });
+    } catch (error) {
+      // An Enter waiting on this image was for a message that had it.
+      sendWhenReadyRef.current = false;
+      onSystemMessageRef.current(`could not attach the pasted image: ${error}`);
     }
-  }, []);
+  }, [countReads]);
 
   const interrupt = useCallback(async () => {
     try {
@@ -3527,7 +3796,16 @@ export const ChatPane = memo(function ChatPane({
     // Beside another session, only the side holding focus may be cut off.
     if (!running || !front) return;
     const onEscape = (event: KeyboardEvent) => {
-      if (event.key !== "Escape" || event.defaultPrevented) return;
+      if (event.key !== "Escape") return;
+      // Where the key was typed, and not `document.activeElement`: React may
+      // have taken a rename box down before the event gets this far.
+      const target = event.target instanceof Element ? event.target : null;
+      const press = {
+        defaultPrevented: event.defaultPrevented,
+        editable: target !== null && target.closest(EDITABLE) !== null,
+        insidePane: target !== null && paneRef.current?.contains(target) === true,
+      };
+      if (!escapeInterrupts(press)) return;
       // Panes for background tabs stay mounted (hidden); only the visible one
       // may catch Escape, or a background turn gets cut off too.
       if (!logRef.current || logRef.current.offsetParent === null) return;
@@ -3587,7 +3865,7 @@ export const ChatPane = memo(function ChatPane({
       if (!aliveRef.current) return;
       emitNotice(
         wasRunning
-          ? `restarted to apply ${what} — picking the interrupted turn back up.`
+          ? `restarted to apply ${what}, picking the interrupted turn back up.`
           : `restarted to apply ${what}.`,
       );
       if (wasRunning) await dispatchTurn(RESUME_AFTER_RESTART, []);
@@ -3628,8 +3906,8 @@ export const ChatPane = memo(function ChatPane({
       modelAliasRef.current = alias;
       setModelAlias(alias);
       onModel(alias);
-      if (!alive) {
-        emitNotice(`model armed: ${alias} — applies when this session starts.`);
+      if (!aliveRef.current) {
+        emitNotice(`model armed: ${alias}, applies when this session starts.`);
         return;
       }
       // A respawn aborts whatever was asked of the outgoing process, and it
@@ -3641,7 +3919,7 @@ export const ChatPane = memo(function ChatPane({
           const applied = result.model ?? alias;
           logDebug(chatId, "control", `set_model · ${applied}`);
           setSpawnedModelAlias(alias);
-          emitNotice(`model: ${applied} — applied to the running session.`);
+          emitNotice(`model: ${applied}, applied to the running session.`);
         })
         .catch((e) => {
           logDebug(chatId, "control", `set_model failed: ${String(e)}`);
@@ -3649,7 +3927,7 @@ export const ChatPane = memo(function ChatPane({
           void restartToApply(`model ${alias}`);
         });
     },
-    [alive, chatId, emitNotice, onModel, restartToApply],
+    [chatId, emitNotice, onModel, restartToApply],
   );
 
   /**
@@ -3681,8 +3959,8 @@ export const ChatPane = memo(function ChatPane({
       effortRef.current = next;
       setEffort(next);
       onEffort(next);
-      if (!alive) {
-        emitNotice(`effort armed: ${next} — applies when this session starts.`);
+      if (!aliveRef.current) {
+        emitNotice(`effort armed: ${next}, applies when this session starts.`);
         return;
       }
       // Read before anything is awaited: it is the turn running when the patch
@@ -3724,11 +4002,11 @@ export const ChatPane = memo(function ChatPane({
       const resolved = next === "default" && outcome.running ? ` (${outcome.running})` : "";
       emitNotice(
         midTurn
-          ? `effort: ${next}${resolved} — applies from the next turn, the one in flight keeps its level.`
-          : `effort: ${next}${resolved} — applied to the running session.`,
+          ? `effort: ${next}${resolved}, applies from the next turn. The one in flight keeps its level.`
+          : `effort: ${next}${resolved}, applied to the running session.`,
       );
     },
-    [alive, chatId, emitNotice, onEffort, restartToApply],
+    [chatId, emitNotice, onEffort, restartToApply],
   );
 
   const pickPermissionMode = useCallback(
@@ -3739,8 +4017,8 @@ export const ChatPane = memo(function ChatPane({
       // own `status` frame for this change can land first, and it would
       // otherwise be reported as a move the session made on its own.
       noticedModeRef.current = mode;
-      if (!alive) {
-        emitNotice(`permission mode armed: ${modeLabel(mode)} — applies when this session starts.`);
+      if (!aliveRef.current) {
+        emitNotice(`permission mode armed: ${modeLabel(mode)}, applies when this session starts.`);
         return;
       }
       // As in `pickModel`: a process spawned since took this pick at launch.
@@ -3753,7 +4031,7 @@ export const ChatPane = memo(function ChatPane({
           setPermissionMode(applied);
           setSpawnedPermissionMode(applied);
           noticedModeRef.current = applied;
-          emitNotice(`permission mode: ${modeLabel(applied)} — applied to the running session.`);
+          emitNotice(`permission mode: ${modeLabel(applied)}, applied to the running session.`);
         })
         .catch((e) => {
           logDebug(chatId, "control", `set_permission_mode failed: ${String(e)}`);
@@ -3767,8 +4045,11 @@ export const ChatPane = memo(function ChatPane({
           void restartToApply(`permission mode ${modeLabel(mode)}`);
         });
     },
-    [alive, chatId, emitNotice, restartToApply],
+    [chatId, emitNotice, restartToApply],
   );
+  useEffect(() => {
+    cycleModeRef.current = () => pickPermissionMode(nextMode(permissionModeRef.current));
+  }, [pickPermissionMode]);
 
   const panelContext = useMemo<PanelContext>(
     () => ({
@@ -3783,13 +4064,26 @@ export const ChatPane = memo(function ChatPane({
     [chatId, cwd, sessionId, catalog, spawnedPermissionMode, applyModel, applyPermissionMode],
   );
 
-  const timeline = useMemo(() => {
-    const entries = toTimeline(items, toolResults);
-    // Forwarding is a spawn flag, so frames keep arriving after a drop back to
-    // `normal`. Dropping the rows here rather than at ingest means raising the
-    // level again shows the ones that arrived in between, instead of a gap.
-    return showsSubagents(level) ? entries : entries.filter((e) => e.kind !== "subagent");
-  }, [items, toolResults, level]);
+  /**
+   * The items this level shows.
+   *
+   * Forwarding is a spawn flag, so frames keep arriving after a drop back to
+   * `normal`. Dropping them here rather than at ingest means raising the level
+   * again shows the ones that arrived in between, instead of a gap. A hidden
+   * frame gives back the same list, so a fan-out nobody is watching does not
+   * re-render the whole log once per frame.
+   */
+  const shownItemsRef = useRef<ChatItem[]>(items);
+  const shownItems = useMemo(() => {
+    const shown = showsSubagents(level) ? items : items.filter((item) => item.kind !== "subagent");
+    shownItemsRef.current = keepIfSame(shownItemsRef.current, shown);
+    return shownItemsRef.current;
+  }, [items, level]);
+  const shownResults = useMemo(
+    () => (showsSubagents(level) ? { ...subagentResults, ...toolResults } : toolResults),
+    [toolResults, subagentResults, level],
+  );
+  const timeline = useMemo(() => toTimeline(shownItems, shownResults), [shownItems, shownResults]);
 
   /**
    * The card the probe's output file belongs to: the newest top-level Bash
@@ -3868,7 +4162,7 @@ export const ChatPane = memo(function ChatPane({
       {
         label: "Send",
         accelerator: CHORD.send,
-        disabled: !alive || (!draft.trim() && attachments.length === 0),
+        disabled: sendState === "nothing",
         run: () => void send(),
       },
       running && {
@@ -3891,11 +4185,24 @@ export const ChatPane = memo(function ChatPane({
       },
       { label: "Restart Session", run: () => void restart() },
     ],
-    [alive, draft, attachments.length, running, send, interrupt, restart, inputHeight],
+    [sendState, draft, attachments.length, running, send, interrupt, restart, inputHeight],
   );
 
   return (
-    <div className="chat">
+    <div
+      className="chat"
+      ref={paneRef}
+      {...{ [DROP_ATTR]: chatId }}
+      onDragEnter={onDragEnter}
+      onDragOver={onDragOver}
+      onDragLeave={onDragLeave}
+      onDrop={onDrop}
+    >
+      {dropHover && (
+        <div className="chat-drop-overlay" aria-hidden="true">
+          <span>Drop to attach images, mention files or add links</span>
+        </div>
+      )}
       {/* Outside the scroller on purpose: it is the only thing saying that the
           rows below are not the newest ones, so it has to stay put while you
           read them. */}
@@ -3964,20 +4271,22 @@ export const ChatPane = memo(function ChatPane({
         }
       >
         <div className="chat-log-body" ref={bodyRef}>
-          <Timeline
-            entries={timeline}
-            toolResults={toolResults}
-            anchorKey={anchored?.key ?? null}
-            onOpenFile={onOpenFile}
-            onDecide={decide}
-            onNoticeAction={runNoticeAction}
-            noticeActionsReady={!running}
-            panelContext={panelContext}
-            logMenu={logMenu}
-            level={level}
-            times={timesOn}
-            live={liveTool}
-          />
+          <LinkContext.Provider value={linkActions}>
+            <Timeline
+              entries={timeline}
+              toolResults={shownResults}
+              anchorKey={anchored?.key ?? null}
+              onOpenFile={onOpenFile}
+              onDecide={decide}
+              onNoticeAction={runNoticeAction}
+              noticeActionsReady={!running}
+              panelContext={panelContext}
+              logMenu={logMenu}
+              level={level}
+              times={timesOn}
+              live={liveTool}
+            />
+          </LinkContext.Provider>
 
           {running && !awaitingPermission && (
             <Activity
@@ -4000,7 +4309,7 @@ export const ChatPane = memo(function ChatPane({
         className="chat-composer"
         onContextMenu={(event) => menu.openContextMenu(event, composerMenu())}
       >
-        {attachments.length > 0 && (
+        {(attachments.length > 0 || imageReads > 0) && (
           <div className="attachment-strip">
             {attachments.map((image) => (
               <span className="attachment-chip" key={image.id}>
@@ -4022,151 +4331,70 @@ export const ChatPane = memo(function ChatPane({
                 </button>
               </span>
             ))}
+            {imageReads > 0 && <span className="attachment-chip">reading image…</span>}
           </div>
         )}
-        <div className="composer-input">
-          <textarea
-            ref={composerRef}
-            value={draft}
-            style={{ height: inputHeight }}
-            onPaste={(event) => void onPaste(event)}
-            placeholder={
-              alive
-                ? "Message Claude…  (/ for commands, @ for files)"
-                : warmed
-                  ? "Not running"
-                  : "Not started"
-            }
-            onChange={(event) => {
-              sendAfterPasteRef.current = false;
-              setDraft(event.target.value);
-              setCaret(event.target.selectionStart ?? event.target.value.length);
-            }}
-            // Fires on every caret move, arrow keys included, which is what
-            // decides whether an `@` mention is under the cursor.
-            onSelect={(event) => setCaret(event.currentTarget.selectionStart ?? 0)}
-            onFocus={() => setMenuDismissed(false)}
-            onBlur={() => setMenuDismissed(true)}
-            onKeyDown={onKeyDown}
-            spellCheck={false}
-          />
-          {menuOpen && (
-            <ComposerMenu
-              items={menuItems}
-              cursor={menuCursor}
-              onPick={pickMenu}
-              onHover={setMenuCursor}
+        <div className="composer-box">
+          <div className="composer-input">
+            <textarea
+              ref={composerRef}
+              value={draft}
+              style={{ height: inputHeight }}
+              onPaste={(event) => void onPaste(event)}
+              placeholder={
+                alive
+                  ? "Message Claude…  (/ for commands, @ for files)"
+                  : warmed
+                    ? "Not running"
+                    : "Not started"
+              }
+              onChange={(event) => {
+                sendWhenReadyRef.current = false;
+                setDraft(event.target.value);
+                setCaret(event.target.selectionStart ?? event.target.value.length);
+              }}
+              // Fires on every caret move, arrow keys included, which is what
+              // decides whether an `@` mention is under the cursor.
+              onSelect={(event) => setCaret(event.currentTarget.selectionStart ?? 0)}
+              onFocus={() => setMenuDismissed(false)}
+              onBlur={() => setMenuDismissed(true)}
+              onKeyDown={onKeyDown}
+              spellCheck={false}
             />
-          )}
-        </div>
-        <div className="composer-bar">
-          <span
-            className="status-dot"
-            data-status={running ? "active" : alive ? "finished" : "idle"}
+            {menuOpen && (
+              <ComposerMenu
+                items={menuItems}
+                cursor={menuCursor}
+                onPick={pickMenu}
+                onHover={setMenuCursor}
+              />
+            )}
+          </div>
+          <ComposerBar
+            running={running}
+            alive={alive}
+            statusLabel={statusLabel}
+            costUsd={costUsd}
+            models={MODELS.map((alias) => ({
+              alias,
+              detail: modelDetail(
+                alias,
+                catalog?.models ?? [],
+                alive && alias === spawnedModelAlias ? model : null,
+              ),
+            }))}
+            model={{ value: modelAlias, running: spawnedModelAlias, onPick: pickModel }}
+            effort={{ value: effort, running: spawnedEffort, onPick: (next) => void pickEffort(next) }}
+            permission={{ value: permissionMode, running: spawnedPermissionMode, onPick: pickPermissionMode }}
+            level={level}
+            onLevel={pickFeedback}
+            sessionId={sessionId}
+            onCopySessionId={() => sessionId && void copyText(sessionId)}
+            canSend={sendState !== "nothing"}
+            onSend={() => void send()}
+            onStop={() => void interrupt()}
+            onRestart={() => void restart()}
           />
-          <span>{running ? "working" : statusLabel}</span>
-          {sessionId && <span title={sessionId}>· {sessionId.slice(0, 8)}</span>}
-          {costUsd !== null && <span>· ${costUsd.toFixed(4)}</span>}
-          <span className="spacer" />
-          <div
-            className="mode-switch"
-            data-pending={modelAlias !== spawnedModelAlias}
-            title={
-              modelAlias !== spawnedModelAlias
-                ? `Pending — running as "${spawnedModelAlias}". Restart to apply.`
-                : alive
-                  ? "Model (applies to the running session)"
-                  : "Model (applies on next start)"
-            }
-          >
-            {MODELS.map((alias) => (
-              <button
-                key={alias}
-                className="toggle-button"
-                data-active={alias === modelAlias}
-                title={modelTitle(
-                  alias,
-                  catalog?.models ?? [],
-                  alive && alias === spawnedModelAlias ? model : null,
-                )}
-                onClick={() => pickModel(alias)}
-              >
-                {alias}
-              </button>
-            ))}
-          </div>
-          <div
-            className="mode-switch"
-            data-pending={effort !== spawnedEffort}
-            title={
-              effort !== spawnedEffort
-                ? `Pending — running at "${spawnedEffort}".`
-                : alive
-                  ? "Thinking effort (applies from the next turn)"
-                  : "Thinking effort (applies on next start)"
-            }
-          >
-            {EFFORT_LEVELS.map((option) => (
-              <button
-                key={option}
-                className="toggle-button"
-                data-active={option === effort}
-                onClick={() => void pickEffort(option)}
-              >
-                {option}
-              </button>
-            ))}
-          </div>
-          <div
-            className="mode-switch"
-            data-pending={permissionMode !== spawnedPermissionMode}
-            title={
-              permissionMode !== spawnedPermissionMode
-                ? `Pending — running as "${spawnedPermissionMode}". Restart to apply.`
-                : alive
-                  ? "Permission mode (applies to the running session)"
-                  : "Permission mode (applies on next start)"
-            }
-          >
-            {PERMISSION_MODES.map((mode) => (
-              <button
-                key={mode}
-                className="toggle-button"
-                data-active={mode === permissionMode}
-                onClick={() => pickPermissionMode(mode)}
-              >
-                {MODE_LABELS[mode]}
-              </button>
-            ))}
-          </div>
-          <div className="mode-switch" title="How much of a turn this pane narrates">
-            {FEEDBACK_LEVELS.map((option) => (
-              <button
-                key={option}
-                className="toggle-button"
-                data-active={option === level}
-                onClick={() => pickFeedback(option)}
-              >
-                {option}
-              </button>
-            ))}
-          </div>
-          <button className="toggle-button" onClick={() => void restart()}>
-            restart
-          </button>
-          {running ? (
-            <button className="danger-button" onClick={() => void interrupt()}>
-              stop
-            </button>
-          ) : (
-            <button
-              className="primary-button"
-              disabled={!alive || (!draft.trim() && attachments.length === 0)}
-              onClick={() => void send()}
-            >
-              Send
-            </button>
-          )}
         </div>
       </div>
     </div>

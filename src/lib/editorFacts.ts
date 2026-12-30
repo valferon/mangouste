@@ -32,24 +32,10 @@ export interface EditorFacts {
   indent: Indent;
   /** Display name, e.g. `TypeScript`. `Plain Text` when nothing claims it. */
   language: string;
-}
-
-/** Caret offset to the line and column an editor would show for it. */
-export function caretAt(text: string, offset: number): { line: number; column: number } {
-  const at = Math.max(0, Math.min(offset, text.length));
-  let line = 1;
-  let lineStart = 0;
-  for (let i = 0; i < at; i += 1) {
-    if (text[i] === "\n") {
-      line += 1;
-      lineStart = i + 1;
-    }
-  }
-  // Columns count characters, so a CRLF's `\r` is not one of them: a caret at
-  // the end of a CRLF line would otherwise read one past where it looks.
-  let column = at - lineStart + 1;
-  if (column > 1 && text[at - 1] === "\r") column -= 1;
-  return { line, column };
+  /** Characters selected, over every caret. 0 when nothing is. */
+  selected: number;
+  /** Carets in play. More than one while editing in several places at once. */
+  carets: number;
 }
 
 /**
@@ -65,29 +51,45 @@ export function detectEol(text: string): Eol {
   return text[newline - 1] === "\r" ? "CRLF" : "LF";
 }
 
+/**
+ * An editor's text as the file has it on disk.
+ *
+ * `text` is the textarea's form, `\n` between every line; this is what puts a
+ * CRLF file's own line endings back before a save.
+ */
+export function toDiskText(text: string, eol: Eol): string {
+  return eol === "CRLF" ? text.replace(/\n/g, "\r\n") : text;
+}
+
 /** How many lines are examined before guessing. Enough for a header and some code. */
 const INDENT_SAMPLE_LINES = 200;
 
+/** Indents wider than this are alignment, not a level. */
+const WIDEST_INDENT = 8;
+
 /**
- * The file's own indentation, guessed the way an editor guesses it.
+ * What one level of indentation is, going by the top of the file.
  *
- * A tab anywhere in a leading run settles it. Otherwise the *smallest* positive
- * space indent wins, not the first one: a file whose first indented line happens
- * to be three levels deep would otherwise be reported as indenting by six.
+ * A tab anywhere in a leading run settles it. Otherwise each line votes for how
+ * far in it sits from the line that encloses it, and the most common step wins.
+ * The smallest indent in the file is not enough: Tab now types whatever this
+ * answers, and a block comment's continuation lines sit one or three spaces in.
  */
 export function detectIndent(text: string): Indent {
-  const lines = text.split("\n", INDENT_SAMPLE_LINES);
-  let smallest = 0;
-  for (const line of lines) {
-    const run = /^[ \t]+/.exec(line);
-    if (!run) continue;
+  const votes = new Map<number, number>();
+  let enclosing: readonly number[] = [];
+  for (const line of text.split("\n", INDENT_SAMPLE_LINES)) {
+    const width = line.search(/[^ \t]/);
     // A line of pure whitespace says nothing about how code is indented.
-    if (run[0].length === line.length) continue;
-    if (run[0].includes("\t")) return { kind: "tabs", size: 4 };
-    const width = run[0].length;
-    if (smallest === 0 || width < smallest) smallest = width;
+    if (width < 0) continue;
+    if (line.slice(0, width).includes("\t")) return { kind: "tabs", size: 4 };
+    enclosing = enclosing.filter((outer) => outer < width);
+    const step = width - (enclosing.at(-1) ?? 0);
+    enclosing = [...enclosing, width];
+    if (step >= 2 && step <= WIDEST_INDENT) votes.set(step, (votes.get(step) ?? 0) + 1);
   }
-  return { kind: "spaces", size: smallest === 0 ? 2 : smallest };
+  const [size = 2] = [...votes].sort((a, b) => b[1] - a[1] || a[0] - b[0])[0] ?? [];
+  return { kind: "spaces", size };
 }
 
 /** `Spaces: 2` / `Tab Size: 4`, as VSCode labels them. */
@@ -165,17 +167,16 @@ export function languageName(path: string): string {
   return LANGUAGE_NAMES[id] ?? id.charAt(0).toUpperCase() + id.slice(1);
 }
 
-/** Everything the status bar needs, derived in one pass over the buffer. */
-export function factsFor(path: string, text: string, caret: number): EditorFacts {
-  const { line, column } = caretAt(text, caret);
-  return {
-    path,
-    line,
-    column,
-    eol: detectEol(text),
-    indent: detectIndent(text),
-    language: languageName(path),
-  };
+/** `Ln 12, Col 4`, and what is selected or how many carets, as VSCode has it. */
+export function describeCaret(
+  facts: Pick<EditorFacts, "line" | "column" | "selected" | "carets">,
+): string {
+  if (facts.carets > 1) {
+    const selected = facts.selected > 0 ? ` (${facts.selected} selected)` : "";
+    return `${facts.carets} selections${selected}`;
+  }
+  const at = `Ln ${facts.line}, Col ${facts.column}`;
+  return facts.selected > 0 ? `${at} (${facts.selected} selected)` : at;
 }
 
 /* ---------- the store ----------
@@ -194,7 +195,20 @@ function announce(): void {
   for (const listener of listeners) listener();
 }
 
+/** Every value but the indent, which is an object, compared as it is. */
+const sameFacts = (a: EditorFacts, b: EditorFacts): boolean =>
+  a.path === b.path &&
+  a.line === b.line &&
+  a.column === b.column &&
+  a.selected === b.selected &&
+  a.carets === b.carets &&
+  a.eol === b.eol &&
+  a.language === b.language &&
+  a.indent.kind === b.indent.kind &&
+  a.indent.size === b.indent.size;
+
 export function publishEditorFacts(facts: EditorFacts): void {
+  if (current !== null && sameFacts(current, facts)) return;
   current = facts;
   announce();
 }

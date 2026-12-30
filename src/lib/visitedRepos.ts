@@ -17,8 +17,9 @@
  * anywhere on disk.
  */
 
-import { useCallback, useMemo, useState } from "react";
-import { KEYS, isRecord, readJson, writeJson } from "./persist";
+import { useCallback, useMemo } from "react";
+import { KEYS } from "./persist";
+import { useSharedMap } from "./sharedMap";
 import type { ProjectGroup } from "./types";
 
 const VISITED_KEY = KEYS.overlay.reposVisited;
@@ -70,6 +71,28 @@ export function pruneVisits(visits: RepoVisits, max: number = MAX_VISITED): Repo
   entries.sort((a, b) => b[1] - a[1]);
   return Object.fromEntries(entries.slice(0, max));
 }
+
+/**
+ * `stored` with one repo stamped, or null when that changes nothing.
+ *
+ * Same-millisecond re-stamps are the common case, from an effect that re-runs
+ * for a reason other than the path, and a write that changes nothing would
+ * still hand every consumer a new object to re-render for.
+ */
+export function applyVisit(stored: RepoVisits, path: string, at: number): RepoVisits | null {
+  return stored[path] === at ? null : pruneVisits({ ...stored, [path]: at });
+}
+
+/** `stored` without one repo, or null when it was not there. */
+export function dropVisit(stored: RepoVisits, path: string): RepoVisits | null {
+  if (stored[path] === undefined) return null;
+  const next = { ...stored };
+  delete next[path];
+  return next;
+}
+
+/** What the store holds, as the rail may use it. One function, so it is stable. */
+const readVisits = (raw: Record<string, unknown>): RepoVisits => pruneVisits(cleanVisits(raw));
 
 /**
  * The name Claude Code would give this path's project directory.
@@ -176,37 +199,19 @@ export interface VisitedRepos {
 }
 
 export function useVisitedRepos(): VisitedRepos {
-  const [visits, setVisits] = useState<RepoVisits>(() =>
-    pruneVisits(
-      cleanVisits(
-        readJson<Record<string, unknown>>(VISITED_KEY, {}, isRecord),
-      ),
-    ),
+  const [visits, update] = useSharedMap(VISITED_KEY, readVisits);
+
+  const recordVisit = useCallback(
+    (path: string) => {
+      if (path) update((stored) => applyVisit(stored, path, Date.now()));
+    },
+    [update],
   );
 
-  const recordVisit = useCallback((path: string) => {
-    if (!path) return;
-    setVisits((current) => {
-      // Same-millisecond re-stamps are the common case — an effect that re-runs
-      // for a reason other than the path — and a write that changes nothing
-      // would still hand every consumer a new object to re-render for.
-      const at = Date.now();
-      if (current[path] === at) return current;
-      const next = pruneVisits({ ...current, [path]: at });
-      writeJson(VISITED_KEY, next);
-      return next;
-    });
-  }, []);
-
-  const forget = useCallback((path: string) => {
-    setVisits((current) => {
-      if (current[path] === undefined) return current;
-      const next = { ...current };
-      delete next[path];
-      writeJson(VISITED_KEY, next);
-      return next;
-    });
-  }, []);
+  const forget = useCallback(
+    (path: string) => update((stored) => dropVisit(stored, path)),
+    [update],
+  );
 
   return useMemo(() => ({ visits, recordVisit, forget }), [visits, recordVisit, forget]);
 }

@@ -10,7 +10,7 @@
 use std::sync::Arc;
 
 use serde_json::{json, Value};
-use tauri::{Emitter, State, Window};
+use tauri::{Emitter, Manager, State, Window};
 
 use crate::chats::{self, ChatManager, ChatStatus, StartOptions};
 use crate::control::{ControlReply, ControlState};
@@ -18,28 +18,36 @@ use crate::permission::{PermissionDecision, PermissionState};
 use crate::pty::{self, PtyState};
 
 /// Spawn a chat, or attach to the live process already running that id.
+///
+/// On a blocking thread, like `claude_restart`: a start waits for a process
+/// still leaving the same session, and may have to end one first.
 #[tauri::command]
-pub fn claude_start(
+pub async fn claude_start(
     manager: State<'_, Arc<ChatManager>>,
-    terminals: State<'_, PtyState>,
     window: Window,
     options: StartOptions,
 ) -> Result<ChatStatus, String> {
-    // A session running in another window's terminal is invisible to the chat
-    // manager, so it is checked here: resuming it in a pane would be a second
-    // `claude` on one transcript.
-    if let Some(owner) = options
-        .resume
-        .as_deref()
-        .and_then(|session| pty::owner_of_session(&terminals, session))
-        .filter(|owner| owner != window.label())
-    {
-        return Err(format!(
-            "this session is open in {}",
-            crate::windows::window_name(&owner)
-        ));
-    }
-    chats::start(&manager, window.label(), options)
+    let manager = Arc::clone(&manager);
+    tauri::async_runtime::spawn_blocking(move || {
+        // A session running in another window's terminal is invisible to the
+        // chat manager, so it is checked here: resuming it in a pane would be a
+        // second `claude` on one transcript.
+        let terminals: State<'_, PtyState> = window.state();
+        if let Some(owner) = options
+            .resume
+            .as_deref()
+            .and_then(|session| pty::owner_of_session(&terminals, session))
+            .filter(|owner| owner != window.label())
+        {
+            return Err(format!(
+                "this session is open in {}",
+                crate::windows::window_name(&owner)
+            ));
+        }
+        chats::start(&manager, window.label(), options)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// Write one frame on a blocking thread.
@@ -106,16 +114,15 @@ pub async fn claude_interrupt(
 /// `start` attaches to a live process, so an explicit restart is the only way to
 /// apply a changed permission mode or recover a wedged session.
 #[tauri::command]
-pub fn claude_restart(
+pub async fn claude_restart(
     manager: State<'_, Arc<ChatManager>>,
     window: Window,
     options: StartOptions,
 ) -> Result<ChatStatus, String> {
-    // Restarting someone else's chat would kill a turn in a window the user is
-    // not looking at, which is the one thing ownership exists to prevent. The
-    // test is inside the kill, so nothing can spawn under this id between them.
-    manager.kill_for(&options.chat_id, None, window.label())?;
-    chats::start(&manager, window.label(), options)
+    let manager = Arc::clone(&manager);
+    tauri::async_runtime::spawn_blocking(move || chats::restart(&manager, window.label(), options))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 /// Stop watching a chat.
@@ -129,6 +136,9 @@ pub fn claude_detach(_chat_id: String) -> Result<(), String> {
 }
 
 /// Kill one chat. `instance` makes a late call from a torn-down pane a no-op.
+///
+/// Sync, so it lands in the order the frontend made its calls. Only the chat's
+/// removal happens here; its process is seen out on another thread.
 #[tauri::command]
 pub fn claude_kill(
     manager: State<'_, Arc<ChatManager>>,

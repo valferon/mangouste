@@ -15,7 +15,7 @@
 import type { RepoStatus } from "./types";
 
 /** The branch-tracking half of a status read. The files are somebody else's job. */
-export type Tracking = Pick<RepoStatus, "branch" | "upstream" | "ahead" | "behind">;
+export type Tracking = Pick<RepoStatus, "branch" | "upstream" | "ahead" | "behind" | "head">;
 
 /**
  * git's own wording for a detached HEAD, verbatim from the porcelain header.
@@ -32,6 +32,24 @@ const DETACHED = "HEAD (no branch)";
  * name is what the chip shows, and `unborn` is what says the rest.
  */
 const NO_COMMITS = /^No commits yet on (.+)$/;
+
+/**
+ * Whether the repo moved between two reads of its refs.
+ *
+ * The commit counts as well as the counts: an amend, a rebase or a commit on a
+ * branch with no upstream leaves ahead and behind where they were. False with
+ * nothing to compare against, since a first read is not a change.
+ */
+export function refsMoved(previous: Tracking | null, next: Tracking): boolean {
+  if (previous === null) return false;
+  return (
+    previous.head !== next.head ||
+    previous.branch !== next.branch ||
+    previous.upstream !== next.upstream ||
+    previous.ahead !== next.ahead ||
+    previous.behind !== next.behind
+  );
+}
 
 /** What the chip shows, and what the branch actually is. */
 export interface BranchLabel {
@@ -150,11 +168,11 @@ export function syncTitle(tracking: Tracking | null): string {
     const ahead = tracking?.ahead ?? 0;
     const state =
       ahead > 0
-        ? `${ahead} to push — pushing is in Source Control`
+        ? `${ahead} to push, from Source Control`
         : "Up to date with " + (tracking?.upstream ?? "the upstream");
     return `${state}\nClick to fetch`;
   }
-  if (news.diverged) return `${describeNews(news)}, and you are ahead — click for why`;
+  if (news.diverged) return `${describeNews(news)}, and you are ahead. Click for why`;
   return `Click to pull ${describeNews(news)}`;
 }
 
@@ -162,7 +180,7 @@ export function syncTitle(tracking: Tracking | null): string {
 export function trackingTitle(tracking: Tracking | null): string {
   const label = branchLabel(tracking);
   if (!label) return "Not a git repository";
-  if (label.detached) return "Detached HEAD — no branch, no upstream";
+  if (label.detached) return "Detached HEAD: no branch, no upstream";
   const lines = [label.unborn ? `${label.text} (no commits yet)` : label.text];
   if (!tracking?.upstream) {
     lines.push("No upstream: nothing to compare against");

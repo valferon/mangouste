@@ -5,6 +5,8 @@ import {
   followRepoSwitch,
   growShares,
   isPaneList,
+  needsHidden,
+  panesForReveal,
   parentOf,
   rerootPane,
   resizePanes,
@@ -151,6 +153,42 @@ describe("followRepoSwitch", () => {
   it("puts only the top pane back on the repo", () => {
     const next = followRepoSwitch([pane("a", "/etc"), pane("b", "/opt")]);
     expect(next.map((p) => p.root)).toEqual([null, "/opt"]);
+  });
+});
+
+describe("panesForReveal", () => {
+  it("puts the top pane back on the repo when no pane can show the folder", () => {
+    const panes = [pane("a", `${REPO}/src`), pane("b", "/etc")];
+    expect(panesForReveal(panes, REPO, `${REPO}/docs/guide`).map((p) => p.root)).toEqual([
+      null,
+      "/etc",
+    ]);
+  });
+
+  it("leaves the stack alone when some pane already covers it", () => {
+    const pinned = [pane("a", "/etc"), pane("b", `${REPO}/docs`)];
+    expect(panesForReveal(pinned, REPO, `${REPO}/docs/guide`)).toBe(pinned);
+    const following = [pane("a"), pane("b", "/etc")];
+    expect(panesForReveal(following, REPO, `${REPO}/docs/guide`)).toBe(following);
+  });
+
+  it("moves nothing for a folder outside the repo, which no reroot would show", () => {
+    const panes = [pane("a", "/etc")];
+    expect(panesForReveal(panes, REPO, "/opt/x")).toBe(panes);
+  });
+});
+
+describe("needsHidden", () => {
+  it("asks for dotfiles only when a segment below the root is one", () => {
+    expect(needsHidden(REPO, `${REPO}/.github/workflows`)).toBe(true);
+    expect(needsHidden(REPO, `${REPO}/packages/x/.config`)).toBe(true);
+    expect(needsHidden(REPO, `${REPO}/docs/guide`)).toBe(false);
+    expect(needsHidden(REPO, REPO)).toBe(false);
+  });
+
+  it("ignores dots in the root itself, whose contents are listed anyway", () => {
+    expect(needsHidden("/home/val/.claude", "/home/val/.claude/skills")).toBe(false);
+    expect(needsHidden("/", "/.cache")).toBe(true);
   });
 });
 

@@ -11,7 +11,12 @@
 //! teardown signals the CLI's whole subtree rather than just the node process at
 //! its root. That group no longer holds the Bash tool's shells, which the CLI
 //! starts in sessions of their own, so teardown also signals every group under
-//! the child (`terminate_tree`).
+//! the child (`signal_tree`).
+//!
+//! Teardown asks before it kills. A chat leaves the map at once, so nothing can
+//! send to it any more, and its process gets SIGTERM and a grace period to shut
+//! down in (`Ending`). Whoever needs the process gone rather than told to go, a
+//! resume of the same session above all, waits for that.
 //!
 //! A session uuid used to double as an alias for its chat, so a sidebar resume
 //! could attach to the process already running that transcript. It never fired:
@@ -25,11 +30,12 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 
 use crate::permission::{PermissionRequest, PermissionState};
 
@@ -38,6 +44,28 @@ pub const EVENT_STDERR: &str = "claude://stderr";
 pub const EVENT_EXIT: &str = "claude://exit";
 pub const EVENT_TOOL_ACTIVITY: &str = "claude://tool-activity";
 pub const EVENT_DEBUG: &str = "claude://debug";
+
+/// How long a CLI that was asked to leave is given before it is killed.
+///
+/// SIGTERM starts an orderly shutdown that takes about a second (see
+/// `renew::STOP_GRACE`). Cutting it off loses whatever the CLI was still
+/// writing, and a CLI cut off between spending its refresh token and storing
+/// the new one leaves the account signed out for good. Five seconds is what the
+/// VS Code extension waits too.
+const KILL_GRACE: Duration = Duration::from_secs(5);
+
+/// The same for every chat together when the app quits. Shorter, because the
+/// main thread waits on it.
+pub const EXIT_GRACE: Duration = Duration::from_secs(2);
+
+/// How long a killed process may take to be reaped by its reader thread.
+const REAP_WAIT: Duration = Duration::from_millis(500);
+
+/// Poll interval while waiting for a process, or an earlier start, to be done.
+const END_POLL: Duration = Duration::from_millis(20);
+
+/// What a start says when its tab or window was closed before it got anywhere.
+const CLOSED_WHILE_STARTING: &str = "this session was closed while it was starting";
 
 pub fn runtime_dir() -> PathBuf {
     if let Ok(base) = std::env::var("XDG_RUNTIME_DIR") {
@@ -217,6 +245,102 @@ impl Chat {
     }
 }
 
+/// A chat taken out of the map whose process may still be running.
+///
+/// Kept in `ChatManager::ending` until the process is gone, so that quitting
+/// waits for a kill another thread is in the middle of, and a resume does not
+/// put a second CLI on a transcript the first is still appending to.
+struct Ending {
+    chat_id: String,
+    chat: Chat,
+    /// A turn was in flight when the chat was taken. Read then, because the
+    /// reader thread clears `running` when it reaps the process.
+    cut_off: bool,
+    /// The last word has been written. A lock rather than a flag: a second
+    /// thread seeing this chat out has to wait for that write, not skip past it
+    /// and let the process exit underneath.
+    settled: Mutex<bool>,
+}
+
+impl Ending {
+    fn reaped(&self) -> bool {
+        self.chat.reaped.load(Ordering::SeqCst)
+    }
+
+    fn holds(&self, session_id: &str) -> bool {
+        holds_session(
+            &self.chat_id,
+            self.chat.session_id.lock().as_deref(),
+            session_id,
+        )
+    }
+
+    /// Say in the transcript that the turn was cut off, if one was.
+    ///
+    /// A turn dies with the process and nothing in the store would say so,
+    /// which left every reader showing the session live for as long as its
+    /// grace windows ran. Only once the process is gone, so the CLI is no
+    /// longer appending, and only for a turn that was actually in flight: a
+    /// chat killed between turns ended cleanly and should keep saying so.
+    ///
+    /// Under the account the process ran on, not the one in effect now. After a
+    /// switch those can hold a copy each, and a marker on the other one would
+    /// make the two diverge: `account::carry_in` then keeps the stale copy, and
+    /// the resume loses every turn made since.
+    ///
+    /// Returns whether this call was the one that did it.
+    fn settle(&self) -> bool {
+        let mut settled = self.settled.lock();
+        if *settled {
+            return false;
+        }
+        if self.cut_off {
+            if let Some(session) = self.chat.session_id.lock().clone() {
+                let path = crate::account::projects_root_of(&self.chat.account)
+                    .and_then(|root| transcript_in(&root, &session));
+                if let Some(path) = path {
+                    crate::sessions::append_interrupt_marker(&path, &session);
+                }
+            }
+        }
+        *settled = true;
+        true
+    }
+
+    /// The session this process was on, as far as anything here knows.
+    fn session(&self) -> Option<String> {
+        self.chat
+            .session_id
+            .lock()
+            .clone()
+            .or_else(|| session_in_chat_id(&self.chat_id).map(str::to_string))
+    }
+}
+
+/// Signal the whole tree of every process here that has not been reaped.
+///
+/// All of them off one read of the process table, which is most of the cost.
+/// A reaped child is skipped: its pid may already be recycled, and killpg would
+/// then hit an unrelated process group. The `reaped` flag flips under the
+/// `child` mutex, so the check cannot race the reap.
+fn signal_all(endings: &[Arc<Ending>], signal: libc::c_int) {
+    if endings.iter().all(|ending| ending.reaped()) {
+        return;
+    }
+    let table = process_table();
+    for ending in endings {
+        let mut child = ending.chat.child.lock();
+        if ending.reaped() {
+            continue;
+        }
+        signal_tree(ending.chat.pid, signal, &table);
+        // Make sure the direct child is gone even if it had left its group.
+        if signal == libc::SIGKILL {
+            let _ = child.kill();
+        }
+    }
+}
+
 /* ---------- manager ---------- */
 
 /// The session uuid a resumed chat carries after its last `|`, if it is one.
@@ -261,12 +385,34 @@ fn resumed_session(options: &StartOptions) -> Option<&str> {
     options.resume.as_deref().filter(|_| !forks)
 }
 
+/// A start that has not finished: spawning, or waiting for its turn to.
+struct Starting {
+    ticket: u64,
+    chat_id: String,
+    /// The session it would become a writer on, as `resumed_session` has it.
+    session: Option<String>,
+    owner: String,
+    /// Its tab or its window was closed meanwhile.
+    cancelled: Arc<AtomicBool>,
+}
+
+impl Starting {
+    /// Whether both would put a process on the same chat or transcript.
+    fn collides(&self, chat_id: &str, session: Option<&str>) -> bool {
+        self.chat_id == chat_id || (session.is_some() && self.session.as_deref() == session)
+    }
+}
+
 #[derive(Default)]
 pub struct ChatManager {
     chats: Mutex<HashMap<String, Chat>>,
-    /// Ids mid-spawn, so two concurrent starts cannot both spawn a child and
-    /// have the second insert orphan the first one's process.
-    spawning: Mutex<HashSet<String>>,
+    /// Chats on their way out. Entered under the `chats` lock, so a chat is
+    /// always in one or the other until its process is gone.
+    ending: Mutex<Vec<Arc<Ending>>>,
+    /// Starts in flight, oldest first, so two concurrent ones cannot both spawn
+    /// a child and have the second insert orphan the first one's process.
+    starting: Mutex<Vec<Starting>>,
+    next_ticket: AtomicU64,
     next_instance: AtomicU64,
     app: Mutex<Option<AppHandle>>,
     permission: Mutex<Option<Arc<PermissionState>>>,
@@ -292,74 +438,104 @@ impl ChatManager {
             .chats
             .lock()
             .get(chat_id)
-            .map(|chat| chat.owner.clone());
+            .map(|chat| chat.owner.clone())
+            // Still talking while it shuts down.
+            .or_else(|| {
+                self.ending
+                    .lock()
+                    .iter()
+                    .find(|ending| ending.chat_id == chat_id)
+                    .map(|ending| ending.chat.owner.clone())
+            });
         let _ = match owner {
             Some(owner) => app.emit_to(owner.as_str(), event, payload),
             None => app.emit(event, payload),
         };
     }
 
-    /// Kill every chat. Called on process exit, which is the whole point of
-    /// this module owning them.
-    pub fn kill_all(&self) {
-        let ids: Vec<String> = self.chats.lock().keys().cloned().collect();
-        for id in ids {
-            self.kill(&id, None);
+    /// End every chat and wait for their processes, until `deadline` at most.
+    /// Called on process exit, which is the whole point of this module owning
+    /// them.
+    ///
+    /// Waits for the chats another thread is ending as well. Closing the last
+    /// window starts a sweep of its own just before the exit, and returning
+    /// while that one had a chat out of the map but not yet signalled left the
+    /// CLI and its tools running with nobody to stop them.
+    pub fn kill_all(&self, deadline: Instant) {
+        self.cancel_starts(|_| true);
+        signal_all(&self.take_all(|_| true), libc::SIGTERM);
+        // A start past its last check for that has a child to hand over first.
+        while !self.starting.lock().is_empty() && Instant::now() < deadline {
+            std::thread::sleep(END_POLL);
         }
+        let left = self.ending.lock().clone();
+        self.see_out(&left, deadline);
     }
 
-    /// Kill the chats one window started. Called when that window is destroyed.
+    /// End the chats one window started, and wait for them. Called when that
+    /// window is destroyed.
     ///
     /// A chat another window has *attached* to still goes, because attaching
     /// shares one process rather than transferring it: the alternative is a
     /// chat whose owner is gone, which is exactly the orphan this module was
     /// written to rule out.
     pub fn kill_owned_by(&self, owner: &str) {
-        let ids: Vec<String> = self
-            .chats
-            .lock()
-            .iter()
-            .filter(|(_, chat)| chat.owner == owner)
-            .map(|(id, _)| id.clone())
-            .collect();
-        for id in ids {
-            self.kill(&id, None);
+        self.cancel_starts(|start| start.owner == owner);
+        self.end(&self.take_all(|chat| chat.owner == owner), KILL_GRACE);
+    }
+
+    /// End whatever is under this id, whoever holds it, and wait until it is
+    /// gone.
+    fn kill(&self, chat_id: &str) {
+        if let Ok(Some(ending)) = self.take(chat_id, None, None) {
+            self.end(&[ending], KILL_GRACE);
         }
     }
 
-    /// Kill one chat. With `instance`, only if it still refers to that spawn.
-    pub fn kill(&self, chat_id: &str, instance: Option<u64>) {
-        let _ = self.kill_scoped(chat_id, instance, None);
-    }
-
-    /// Kill one chat, but only if `owner` is the window holding it.
+    /// End one chat, but only if `owner` is the window holding it. With
+    /// `instance`, only if it still refers to that spawn.
     ///
-    /// The ownership test runs under the same lock as the removal, which is the
-    /// whole reason this exists rather than a check at the call site: between a
-    /// caller reading ownership and acting on it, the chat can have died and
-    /// another window spawned its own under the same id — and killing *that*
-    /// one is exactly the cross-window interruption ownership is for.
+    /// Returns once the chat is out of the map. Its process is signalled and
+    /// waited for on a thread of its own, because this is called on the main
+    /// one; `wait_gone` is for whoever needs it gone.
     pub fn kill_for(
-        &self,
+        self: &Arc<Self>,
         chat_id: &str,
         instance: Option<u64>,
         owner: &str,
     ) -> Result<(), String> {
-        self.kill_scoped(chat_id, instance, Some(owner))
+        // Closed before it was up: a start still waiting or spawning would
+        // otherwise come up after this with no tab to reach it from. Before the
+        // take: a start reads this under the lock it enters the map with, so it
+        // either sees it or is there to be taken.
+        if instance.is_none() {
+            self.cancel_starts(|start| start.chat_id == chat_id && start.owner == owner);
+        }
+        if let Some(ending) = self.take(chat_id, instance, Some(owner))? {
+            self.end_behind(ending);
+        }
+        Ok(())
     }
 
-    /// The body of both. `owner` of `None` kills whoever holds it, which is what
-    /// a window closing and the process exiting both mean.
-    fn kill_scoped(
+    /// Take one chat out of the map, to be ended. `None` when there is nothing
+    /// under that id, or not the spawn `instance` names.
+    ///
+    /// `owner` of `None` takes it from whoever holds it. The ownership test runs
+    /// under the same lock as the removal, which is the whole reason it is here
+    /// rather than a check at the call site: between a caller reading ownership
+    /// and acting on it, the chat can have died and another window spawned its
+    /// own under the same id, and killing *that* one is exactly the cross-window
+    /// interruption ownership is for.
+    fn take(
         &self,
         chat_id: &str,
         instance: Option<u64>,
         owner: Option<&str>,
-    ) -> Result<(), String> {
+    ) -> Result<Option<Arc<Ending>>, String> {
         let mut chats = self.chats.lock();
         if let Some(chat) = chats.get(chat_id) {
             if instance.is_some_and(|wanted| wanted != chat.instance) {
-                return Ok(());
+                return Ok(None);
             }
             if let Some(owner) = owner {
                 if chat.alive.load(Ordering::SeqCst) && chat.owner != owner {
@@ -370,10 +546,47 @@ impl ChatManager {
                 }
             }
         }
-        let Some(chat) = chats.remove(chat_id) else {
-            return Ok(());
-        };
+        let taken = chats
+            .remove(chat_id)
+            .map(|chat| self.begin_ending(chat_id, chat));
         drop(chats);
+        if taken.is_some() {
+            self.forget(chat_id);
+        }
+        Ok(taken)
+    }
+
+    /// Take every chat `matches` picks.
+    fn take_all(&self, matches: impl Fn(&Chat) -> bool) -> Vec<Arc<Ending>> {
+        let ids: Vec<String> = self
+            .chats
+            .lock()
+            .iter()
+            .filter(|(_, chat)| matches(chat))
+            .map(|(id, _)| id.clone())
+            .collect();
+        ids.iter()
+            .filter_map(|id| self.take(id, None, None).ok().flatten())
+            .collect()
+    }
+
+    /// Record a chat as on its way out. Called under the `chats` lock, so there
+    /// is no moment at which it is in neither place.
+    fn begin_ending(&self, chat_id: &str, chat: Chat) -> Arc<Ending> {
+        let cut_off = chat.running.load(Ordering::SeqCst);
+        chat.alive.store(false, Ordering::SeqCst);
+        let ending = Arc::new(Ending {
+            chat_id: chat_id.to_string(),
+            chat,
+            cut_off,
+            settled: Mutex::new(false),
+        });
+        self.ending.lock().push(Arc::clone(&ending));
+        ending
+    }
+
+    /// Drop what is kept for a chat outside its process.
+    fn forget(&self, chat_id: &str) {
         // Pending prompts die with the chat: a bridge thread parked on one
         // would otherwise wait forever, and `pending_for` would hand the stale
         // ask to whatever chat next takes this id.
@@ -382,32 +595,91 @@ impl ChatManager {
         }
         let _ = std::fs::remove_file(mcp_config_path(chat_id));
         let _ = std::fs::remove_file(debug_log_path(chat_id));
-        chat.alive.store(false, Ordering::SeqCst);
-        // Signal the whole tree so the CLI's own children go too, then make
-        // sure the direct child is gone even if it had already left its group.
-        // Skipped once the reader thread has reaped the child: its pid may
-        // already be recycled, and killpg would then hit an unrelated process
-        // group. The `reaped` flag flips under this same mutex, so the check
-        // cannot race the reap.
-        let mut child = chat.child.lock();
-        if !chat.reaped.load(Ordering::SeqCst) {
-            terminate_tree(chat.pid);
-            let _ = child.kill();
+    }
+
+    /// Ask these processes to leave, and wait until they have.
+    fn end(&self, endings: &[Arc<Ending>], grace: Duration) {
+        signal_all(endings, libc::SIGTERM);
+        self.see_out(endings, Instant::now() + grace);
+    }
+
+    /// `end`, without holding up the caller.
+    fn end_behind(self: &Arc<Self>, ending: Arc<Ending>) {
+        let manager = Arc::clone(self);
+        std::thread::spawn(move || manager.end(&[ending], KILL_GRACE));
+    }
+
+    /// Wait for processes already asked to leave, and kill what is left of them
+    /// at `deadline`: one deadline for all, not one each.
+    fn see_out(&self, endings: &[Arc<Ending>], deadline: Instant) {
+        let left = self.settle_reaped(endings, deadline);
+        if left.is_empty() {
+            return;
         }
-        drop(child);
-        // A turn dies with the process and nothing in the store would say so,
-        // which left every reader showing the session live for as long as its
-        // grace windows ran. Written after the signal, so the CLI is no longer
-        // appending, and only for a turn that was actually in flight: a chat
-        // killed between turns ended cleanly and should keep saying so.
-        if chat.running.load(Ordering::SeqCst) {
-            if let Some(session) = chat.session_id.lock().clone() {
-                if let Some(path) = transcript_path(&session) {
-                    crate::sessions::append_interrupt_marker(&path, &session);
-                }
+        signal_all(&left, libc::SIGKILL);
+        // One that is still not reaped after this is dead all the same: some
+        // other process holds its stdout open, and the reader thread reaps only
+        // once that ends. Nothing appends to the transcript any more.
+        for ending in self.settle_reaped(&left, Instant::now() + REAP_WAIT) {
+            self.settle(&ending);
+        }
+    }
+
+    /// Settle each of these as its process goes. Returns the ones that were
+    /// still there at `deadline`.
+    fn settle_reaped(&self, endings: &[Arc<Ending>], deadline: Instant) -> Vec<Arc<Ending>> {
+        let mut left = endings.to_vec();
+        loop {
+            let (gone, still): (Vec<_>, Vec<_>) =
+                left.into_iter().partition(|ending| ending.reaped());
+            for ending in &gone {
+                self.settle(ending);
+            }
+            if still.is_empty() || Instant::now() >= deadline {
+                return still;
+            }
+            left = still;
+            std::thread::sleep(END_POLL);
+        }
+    }
+
+    /// The process is gone: write its last word, then stop tracking it.
+    fn settle(&self, ending: &Arc<Ending>) {
+        // The background commands it had running went with it. Once, and before
+        // the chat leaves `ending`: a resume waits for that, so what the next
+        // process launches is always newer than this.
+        if ending.settle() {
+            if let (Some(app), Some(session)) = (self.app.lock().clone(), ending.session()) {
+                let cache = app.state::<crate::sessions::SessionCache>();
+                crate::sessions::forget_background_tasks(&cache, &session);
             }
         }
-        Ok(())
+        self.ending
+            .lock()
+            .retain(|other| !Arc::ptr_eq(other, ending));
+    }
+
+    /// Wait until no process on its way out matches. Not for the main thread.
+    ///
+    /// No deadline of its own: every entry has a thread seeing it out, which
+    /// kills it after the grace.
+    fn wait_gone(&self, matches: impl Fn(&Ending) -> bool) {
+        while self.ending.lock().iter().any(|ending| matches(ending)) {
+            std::thread::sleep(END_POLL);
+        }
+    }
+
+    /// Wait for a chat that was on this session and has been closed to be gone,
+    /// before something outside this module resumes it.
+    pub fn wait_session_gone(&self, session_id: &str) {
+        self.wait_gone(|ending| ending.holds(session_id));
+    }
+
+    /// Tell the starts `matches` picks that nobody wants them any more.
+    fn cancel_starts(&self, matches: impl Fn(&Starting) -> bool) {
+        for start in self.starting.lock().iter().filter(|start| matches(start)) {
+            start.cancelled.store(true, Ordering::SeqCst);
+        }
     }
 
     /// Session ids held by the live chats among `chat_ids`.
@@ -442,15 +714,31 @@ impl ChatManager {
     /// that session is exactly as owned as a resumed one. The chat id is still
     /// checked, for the window between a resume being asked for and the CLI
     /// announcing the session back.
+    ///
+    /// A start in flight counts too. A restart takes the chat out of the map
+    /// until the old process has left, seconds in which another window asking
+    /// would have been told the session was free. The live chat is asked first,
+    /// since a start from another window may be queued only to be refused.
     pub fn owner_of_session(&self, session_id: &str) -> Option<String> {
-        self.chats
+        let live = self
+            .chats
             .lock()
             .iter()
             .find(|(chat_id, chat)| {
                 chat.alive.load(Ordering::SeqCst)
                     && holds_session(chat_id, chat.session_id.lock().as_deref(), session_id)
             })
-            .map(|(_, chat)| chat.owner.clone())
+            .map(|(_, chat)| chat.owner.clone());
+        live.or_else(|| {
+            self.starting
+                .lock()
+                .iter()
+                .find(|start| {
+                    !start.cancelled.load(Ordering::SeqCst)
+                        && start.session.as_deref() == Some(session_id)
+                })
+                .map(|start| start.owner.clone())
+        })
     }
 
     /// Which window owns the live chat under this id, if one does.
@@ -526,6 +814,17 @@ impl ChatManager {
     }
 
     pub fn send_frame(&self, chat_id: &str, frame: &Value) -> Result<(), String> {
+        // A restart takes the chat out of the map until the old process has
+        // left, a second or so in which the pane still takes a prompt. It waits
+        // for the new process rather than failing with "no chat".
+        while self
+            .starting
+            .lock()
+            .iter()
+            .any(|start| start.chat_id == chat_id)
+        {
+            std::thread::sleep(END_POLL);
+        }
         let stdin = self.stdin_handle(chat_id)?;
         // A user frame opens a turn; track it so a pane can show "working…".
         if frame.get("type").and_then(|v| v.as_str()) == Some("user") {
@@ -547,7 +846,7 @@ impl ChatManager {
             // The baseline is read before `running` flips, outside the chats
             // lock: off Linux the scan is a `ps` spawn.
             if let Some((pid, baseline, running)) = opening {
-                *baseline.lock() = group_processes(pid).iter().map(|p| p.pid).collect();
+                *baseline.lock() = child_processes(pid).iter().map(|p| p.pid).collect();
                 running.store(true, Ordering::SeqCst);
             }
         }
@@ -675,9 +974,13 @@ fn derive_title(text: &str) -> Option<String> {
 /// project dirs: the cwd-to-dirname escaping is lossy, so the directory name
 /// cannot be computed from `cwd` alone.
 pub(crate) fn transcript_path(session_id: &str) -> Option<PathBuf> {
-    let root = crate::sessions::projects_root()?;
+    transcript_in(&crate::sessions::projects_root()?, session_id)
+}
+
+/// `transcript_path` under one projects directory.
+fn transcript_in(root: &Path, session_id: &str) -> Option<PathBuf> {
     let name = format!("{session_id}.jsonl");
-    for (dir, _) in crate::sessions::project_dirs(&root) {
+    for (dir, _) in crate::sessions::project_dirs(root) {
         let candidate = dir.join(&name);
         if candidate.is_file() {
             return Some(candidate);
@@ -927,10 +1230,13 @@ pub(crate) fn helper_output(mut child: Child, timeout_ms: u64) -> Result<String,
 // it that was not there before the turn started is tool work; the newest such
 // process is the one worth naming.
 //
-// "Under it" is the process group the child gets at spawn *or* the CLI's
-// descendants by parent pid. The group alone used to be enough, but current
-// CLIs start each Bash shell in a session of its own (`setsid`), so a shell and
-// everything it runs sit outside the group while still being its children.
+// "Under it" is the CLI's descendants by parent pid. The process group the
+// child gets at spawn used to be enough, but current CLIs start each Bash shell
+// in a session of its own (`setsid`), so a shell and everything it runs sit
+// outside the group while still being its children. Teardown takes the group
+// *or* the descendants, because there a process that was reparented away while
+// staying in the group matters; finding those means reading every process on
+// the machine, which is too much to do once a second for each running session.
 
 struct GroupProc {
     pid: u32,
@@ -957,12 +1263,69 @@ struct ProcRow {
     zombie: bool,
 }
 
-/// Every process in `root`'s group or below it, except `root` itself.
-fn group_processes(root: u32) -> Vec<GroupProc> {
-    under_root(root, process_table())
+/// Every process below `root`, for the liveness probe and its baselines.
+///
+/// Both have to come through here. A process only one way of looking finds
+/// would be missing from the baseline and then reported as new work.
+#[cfg(target_os = "linux")]
+fn child_processes(root: u32) -> Vec<GroupProc> {
+    if children_listed() {
+        under_root(root, &descendant_rows(root))
+    } else {
+        under_root(root, &process_table())
+    }
 }
 
-/// SIGTERM `root`'s group and every process group started under it.
+/// `ps` cannot select a subtree, so off Linux this is the whole table.
+#[cfg(not(target_os = "linux"))]
+fn child_processes(root: u32) -> Vec<GroupProc> {
+    under_root(root, &process_table())
+}
+
+/// Whether this kernel lists a task's children in `/proc`, which is a build
+/// option. Asked once, so every scan answers the same way.
+#[cfg(target_os = "linux")]
+fn children_listed() -> bool {
+    static LISTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *LISTED.get_or_init(|| {
+        let pid = std::process::id();
+        Path::new(&format!("/proc/{pid}/task/{pid}/children")).exists()
+    })
+}
+
+/// The rows below `root`, found by walking down from it.
+///
+/// A few dozen reads where the whole table is thousands. Each thread lists the
+/// children it forked itself, so every task of a process is asked.
+#[cfg(target_os = "linux")]
+fn descendant_rows(root: u32) -> Vec<ProcRow> {
+    let clock = Clock::read();
+    let mut seen = HashSet::from([root]);
+    let mut rows = Vec::new();
+    let mut stack = vec![root];
+    while let Some(pid) = stack.pop() {
+        let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) else {
+            continue;
+        };
+        for task in tasks.flatten() {
+            let children = std::fs::read_to_string(task.path().join("children"));
+            for child in children
+                .unwrap_or_default()
+                .split_whitespace()
+                .filter_map(|pid| pid.parse::<u32>().ok())
+            {
+                if seen.insert(child) {
+                    rows.extend(proc_row(child, &clock));
+                    stack.push(child);
+                }
+            }
+        }
+    }
+    rows
+}
+
+/// Signal `root`'s group and every process group started under it. `table` is
+/// the whole process table, read before anything was signalled.
 ///
 /// Its own group is no longer the whole tree: the CLI `setsid`s each Bash
 /// shell, so a `kubectl` or `ansible-playbook` mid-run sits in a group of its
@@ -970,13 +1333,13 @@ fn group_processes(root: u32) -> Vec<GroupProc> {
 /// anything is signalled, because once the CLI dies its children lose the
 /// parent link that finds them. A foreign group is never signalled: only
 /// groups whose leader is itself under `root`, plus stray members one by one.
-fn terminate_tree(root: u32) {
-    let procs = group_processes(root);
-    unsafe { libc::killpg(root as i32, libc::SIGTERM) };
+fn signal_tree(root: u32, signal: libc::c_int, table: &[ProcRow]) {
+    let procs = under_root(root, table);
+    unsafe { libc::killpg(root as i32, signal) };
     for target in tree_signals(root, &procs) {
         match target {
-            Signal::Group(pgid) => unsafe { libc::killpg(pgid as i32, libc::SIGTERM) },
-            Signal::Process(pid) => unsafe { libc::kill(pid as i32, libc::SIGTERM) },
+            Signal::Group(pgid) => unsafe { libc::killpg(pgid as i32, signal) },
+            Signal::Process(pid) => unsafe { libc::kill(pid as i32, signal) },
         };
     }
 }
@@ -987,7 +1350,7 @@ enum Signal {
     Process(u32),
 }
 
-/// What `terminate_tree` signals beyond `root`'s own group.
+/// What `signal_tree` signals beyond `root`'s own group.
 fn tree_signals(root: u32, procs: &[GroupProc]) -> Vec<Signal> {
     let pids: HashSet<u32> = procs.iter().map(|p| p.pid).collect();
     let mut signals: Vec<Signal> = procs
@@ -1007,9 +1370,9 @@ fn tree_signals(root: u32, procs: &[GroupProc]) -> Vec<Signal> {
 }
 
 /// The rows in `root`'s process group or descended from it by parent pid.
-fn under_root(root: u32, rows: Vec<ProcRow>) -> Vec<GroupProc> {
+fn under_root(root: u32, rows: &[ProcRow]) -> Vec<GroupProc> {
     let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
-    for row in &rows {
+    for row in rows {
         children.entry(row.ppid).or_default().push(row.pid);
     }
     let mut below = HashSet::new();
@@ -1021,7 +1384,7 @@ fn under_root(root: u32, rows: Vec<ProcRow>) -> Vec<GroupProc> {
             }
         }
     }
-    rows.into_iter()
+    rows.iter()
         .filter(|row| row.pid != root && (row.pgrp == root || below.contains(&row.pid)))
         .map(|row| GroupProc {
             pid: row.pid,
@@ -1034,56 +1397,66 @@ fn under_root(root: u32, rows: Vec<ProcRow>) -> Vec<GroupProc> {
         .collect()
 }
 
+/// What turns a kernel start time into a wall-clock one.
+#[cfg(target_os = "linux")]
+struct Clock {
+    boot_secs: u64,
+    ticks: u64,
+}
+
+#[cfg(target_os = "linux")]
+impl Clock {
+    fn read() -> Self {
+        // starttime is in clock ticks since boot; `btime` anchors boot to the epoch.
+        let boot_secs = std::fs::read_to_string("/proc/stat")
+            .ok()
+            .and_then(|stat| {
+                stat.lines()
+                    .find_map(|line| line.strip_prefix("btime "))
+                    .and_then(|value| value.trim().parse::<u64>().ok())
+            })
+            .unwrap_or(0);
+        let ticks = match unsafe { libc::sysconf(libc::_SC_CLK_TCK) } {
+            n if n > 0 => n as u64,
+            _ => 100,
+        };
+        Clock { boot_secs, ticks }
+    }
+}
+
+/// One process's row. None for anything already gone.
+#[cfg(target_os = "linux")]
+fn proc_row(pid: u32, clock: &Clock) -> Option<ProcRow> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // comm may contain spaces or parens; fields resume after the last ')'.
+    let rest = stat.rfind(')').map(|i| &stat[i + 1..])?;
+    let fields: Vec<&str> = rest.split_whitespace().collect();
+    // After comm: [0] state, [1] ppid, [2] pgrp, ..., [19] starttime.
+    if fields.len() < 20 {
+        return None;
+    }
+    let start_ticks: u64 = fields[19].parse().unwrap_or(0);
+    Some(ProcRow {
+        pid,
+        ppid: fields[1].parse().unwrap_or(0),
+        pgrp: fields[2].parse().unwrap_or(0),
+        rank: start_ticks,
+        started_ms: clock.boot_secs * 1000 + start_ticks * 1000 / clock.ticks,
+        zombie: fields[0] == "Z",
+    })
+}
+
 #[cfg(target_os = "linux")]
 fn process_table() -> Vec<ProcRow> {
-    let mut rows = Vec::new();
     let Ok(entries) = std::fs::read_dir("/proc") else {
-        return rows;
+        return Vec::new();
     };
-    // starttime is in clock ticks since boot; `btime` anchors boot to the epoch.
-    let boot_secs = std::fs::read_to_string("/proc/stat")
-        .ok()
-        .and_then(|stat| {
-            stat.lines()
-                .find_map(|line| line.strip_prefix("btime "))
-                .and_then(|value| value.trim().parse::<u64>().ok())
-        })
-        .unwrap_or(0);
-    let ticks = match unsafe { libc::sysconf(libc::_SC_CLK_TCK) } {
-        n if n > 0 => n as u64,
-        _ => 100,
-    };
-    for entry in entries.flatten() {
-        let Some(pid) = entry
-            .file_name()
-            .to_str()
-            .and_then(|s| s.parse::<u32>().ok())
-        else {
-            continue;
-        };
-        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
-            continue;
-        };
-        // comm may contain spaces or parens; fields resume after the last ')'.
-        let Some(rest) = stat.rfind(')').map(|i| &stat[i + 1..]) else {
-            continue;
-        };
-        let fields: Vec<&str> = rest.split_whitespace().collect();
-        // After comm: [0] state, [1] ppid, [2] pgrp, ..., [19] starttime.
-        if fields.len() < 20 {
-            continue;
-        }
-        let start_ticks: u64 = fields[19].parse().unwrap_or(0);
-        rows.push(ProcRow {
-            pid,
-            ppid: fields[1].parse().unwrap_or(0),
-            pgrp: fields[2].parse().unwrap_or(0),
-            rank: start_ticks,
-            started_ms: boot_secs * 1000 + start_ticks * 1000 / ticks,
-            zombie: fields[0] == "Z",
-        });
-    }
-    rows
+    let clock = Clock::read();
+    entries
+        .flatten()
+        .filter_map(|entry| entry.file_name().to_str()?.parse::<u32>().ok())
+        .filter_map(|pid| proc_row(pid, &clock))
+        .collect()
 }
 
 /// `ps` stands in for `/proc`, which only Linux has. One sweep of the whole
@@ -1127,7 +1500,7 @@ fn process_table() -> Vec<ProcRow> {
 
 /// Parse a `ps -o etime` value (`[[dd-]hh:]mm:ss`) into seconds.
 ///
-/// Only `group_processes` off Linux calls this, but it stays compiled
+/// Only `process_table` off Linux calls this, but it stays compiled
 /// everywhere so its tests run on any host.
 #[cfg_attr(target_os = "linux", allow(dead_code))]
 fn parse_etime(raw: &str) -> u64 {
@@ -1139,6 +1512,39 @@ fn parse_etime(raw: &str) -> u64 {
         acc * 60 + part.parse::<u64>().unwrap_or(0)
     });
     days * 86_400 + seconds
+}
+
+/// The processes the running turn started: whatever is alive that was not when
+/// it opened, newest first.
+fn fresh_work<'a>(procs: &'a [GroupProc], baseline: &HashSet<u32>) -> Vec<&'a GroupProc> {
+    let mut fresh: Vec<&GroupProc> = procs
+        .iter()
+        .filter(|p| !p.zombie && !baseline.contains(&p.pid))
+        .collect();
+    fresh.sort_by_key(|p| std::cmp::Reverse(p.rank));
+    fresh
+}
+
+/// `baseline` with everything now running added to it.
+///
+/// For the CLI's `init` frame. A prompt sent straight after the spawn has its
+/// baseline taken before the CLI has started its MCP servers, which then read
+/// as the turn's own work until the next one. No tool can have run before
+/// `init`, so whatever is up by then is a helper. Added rather than replaced: a
+/// helper seen at the send and missed now would come back as work.
+fn with_helpers(baseline: &HashSet<u32>, procs: &[GroupProc]) -> HashSet<u32> {
+    baseline
+        .iter()
+        .copied()
+        .chain(procs.iter().map(|p| p.pid))
+        .collect()
+}
+
+/// Whether a frame is the CLI announcing the session, as it does when a turn
+/// opens and before the model is asked anything.
+fn is_init(frame: &Value) -> bool {
+    let field = |name| frame.get(name).and_then(Value::as_str);
+    field("type") == Some("system") && field("subtype") == Some("init")
 }
 
 /// Process lines the probe sends per tick. Generous, because the pane folds
@@ -1507,34 +1913,117 @@ fn build_args(
     args
 }
 
-/// Releases a `ChatManager::spawning` reservation on every exit path.
-struct SpawnReservation<'a> {
+/// A start's place in `ChatManager::starting`, given up on every exit path.
+struct Turn<'a> {
     manager: &'a ChatManager,
-    id: String,
+    ticket: u64,
+    cancelled: Arc<AtomicBool>,
 }
 
-impl Drop for SpawnReservation<'_> {
+impl<'a> Turn<'a> {
+    /// Queue up, and wait until no earlier start is on the same chat or session.
+    ///
+    /// Waiting rather than refusing: the caller that arrives second is the one
+    /// whose pane is on screen, and it attaches to what the first one spawned.
+    fn wait(
+        manager: &'a ChatManager,
+        chat_id: &str,
+        session: Option<&str>,
+        owner: &str,
+    ) -> Result<Self, String> {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let mut starting = manager.starting.lock();
+        let ticket = manager.next_ticket.fetch_add(1, Ordering::SeqCst);
+        starting.push(Starting {
+            ticket,
+            chat_id: chat_id.to_string(),
+            session: session.map(str::to_string),
+            owner: owner.to_string(),
+            cancelled: Arc::clone(&cancelled),
+        });
+        drop(starting);
+        let turn = Turn {
+            manager,
+            ticket,
+            cancelled,
+        };
+        loop {
+            turn.still_wanted()?;
+            let ahead = manager
+                .starting
+                .lock()
+                .iter()
+                .any(|start| start.ticket < ticket && start.collides(chat_id, session));
+            if !ahead {
+                return Ok(turn);
+            }
+            std::thread::sleep(END_POLL);
+        }
+    }
+
+    fn cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+
+    fn still_wanted(&self) -> Result<(), String> {
+        if self.cancelled() {
+            return Err(CLOSED_WHILE_STARTING.into());
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Turn<'_> {
     fn drop(&mut self) {
-        self.manager.spawning.lock().remove(&self.id);
+        self.manager
+            .starting
+            .lock()
+            .retain(|start| start.ticket != self.ticket);
     }
 }
 
 /// Start a chat, or attach to the one already running that id.
+///
+/// Not for the main thread, and nor is `restart`: a process still leaving the
+/// same session is waited out first.
 pub fn start(
     manager: &Arc<ChatManager>,
     owner: &str,
     options: StartOptions,
 ) -> Result<ChatStatus, String> {
-    // Reserve the id before the liveness check: two concurrent starts would
-    // otherwise both find nothing live and both spawn, and the loser's insert
-    // would drop the winner's Chat, orphaning its process.
-    if !manager.spawning.lock().insert(options.chat_id.clone()) {
-        return Err(format!("chat `{}` is already starting", options.chat_id));
+    launch(manager, owner, options, false, &claude_binary())
+}
+
+/// End whatever runs under this id, and start it afresh once that is gone.
+pub fn restart(
+    manager: &Arc<ChatManager>,
+    owner: &str,
+    options: StartOptions,
+) -> Result<ChatStatus, String> {
+    launch(manager, owner, options, true, &claude_binary())
+}
+
+/// The body of both. `program` is the CLI to run, so a test can name another.
+fn launch(
+    manager: &Arc<ChatManager>,
+    owner: &str,
+    options: StartOptions,
+    fresh: bool,
+    program: &str,
+) -> Result<ChatStatus, String> {
+    // In line before the liveness check: two concurrent starts would otherwise
+    // both find nothing live and both spawn, and the loser's insert would drop
+    // the winner's Chat, orphaning its process.
+    let turn = Turn::wait(manager, &options.chat_id, resumed_session(&options), owner)?;
+    if fresh {
+        // Restarting someone else's chat would kill a turn in a window the user
+        // is not looking at, which is the one thing ownership exists to
+        // prevent. The test is inside the take, so nothing can spawn under this
+        // id between them.
+        if let Some(ending) = manager.take(&options.chat_id, None, Some(owner))? {
+            manager.end(&[ending], KILL_GRACE);
+        }
     }
-    let _reservation = SpawnReservation {
-        manager,
-        id: options.chat_id.clone(),
-    };
     {
         let chats = manager.chats.lock();
         if let Some(chat) = chats.get(&options.chat_id) {
@@ -1590,12 +2079,20 @@ pub fn start(
                 crate::windows::window_name(&orphan_owner)
             ));
         }
-        manager.kill(&orphan_id, None);
+        manager.kill(&orphan_id);
     }
     // Not live: clear any dead entry before spawning over it. A dead chat is
     // nobody's — its window may even be gone — so whichever window asks next
     // gets it, and becomes its owner by spawning the process it refers to.
-    manager.kill(&options.chat_id, None);
+    manager.kill(&options.chat_id);
+    // A tab closed a moment ago leaves its CLI shutting down, and resuming over
+    // it would put two of them on one transcript.
+    manager.wait_gone(|ending| {
+        !turn.cancelled()
+            && (ending.chat_id == options.chat_id
+                || resumed_session(&options).is_some_and(|session| ending.holds(session)))
+    });
+    turn.still_wanted()?;
 
     let instance = manager.next_instance.fetch_add(1, Ordering::SeqCst) + 1;
     let permission_config = manager
@@ -1619,9 +2116,10 @@ pub fn start(
     if let Some(session) = options.resume.as_deref() {
         crate::account::carry_transcript(session, &account);
     }
-    let mut command = Command::new(claude_binary());
+    let mut command = Command::new(program);
     crate::env::with_child_path(&mut command);
     crate::account::apply_as(&mut command, &account);
+    crate::priority::behind_the_window(&mut command);
     command
         .args(build_args(
             &options,
@@ -1699,7 +2197,7 @@ pub fn start(
                         // into a reap poll that a blocked write would never
                         // let finish. `reaped` is only set after this loop, so
                         // the pid is still ours to signal.
-                        terminate_tree(pid);
+                        signal_tree(pid, libc::SIGTERM, &process_table());
                         let mut guard = child.lock();
                         let _ = guard.kill();
                         break;
@@ -1752,6 +2250,11 @@ pub fn start(
                                 settle_title(&sid, &prompt);
                             }
                         }
+                        if is_init(&value) {
+                            let helpers = child_processes(pid);
+                            let mut baseline = baseline.lock();
+                            *baseline = with_helpers(&baseline, &helpers);
+                        }
                         match turn_edge(&value) {
                             Some(false) => running.store(false, Ordering::SeqCst),
                             // A turn that opened without `send_frame` seeing
@@ -1762,7 +2265,7 @@ pub fn start(
                             // is taken first, as `send_frame` takes it.
                             Some(true) if !running.load(Ordering::SeqCst) => {
                                 *baseline.lock() =
-                                    group_processes(pid).iter().map(|p| p.pid).collect();
+                                    child_processes(pid).iter().map(|p| p.pid).collect();
                                 running.store(true, Ordering::SeqCst);
                             }
                             _ => {}
@@ -1786,11 +2289,11 @@ pub fn start(
                     }
                 }
             }
-            // Reap without holding the mutex across a blocking wait(): `kill`
-            // and the exit handler need this lock, and wait() can take
-            // arbitrarily long. try_wait is instant, so a poll loop keeps the
-            // lock uncontended; `reaped` flips under the same lock so `kill`
-            // can never signal a recycled pid.
+            // Reap without holding the mutex across a blocking wait():
+            // `signal_all` needs this lock, and wait() can take arbitrarily
+            // long. try_wait is instant, so a poll loop keeps the lock
+            // uncontended; `reaped` flips under the same lock so a recycled
+            // pid is never signalled.
             let code = loop {
                 let mut guard = child.lock();
                 match guard.try_wait() {
@@ -1839,11 +2342,11 @@ pub fn start(
 
     // Tool liveness: name what is actually executing while a turn is running.
     // The baseline is taken as each turn opens (see `send_frame`, and the
-    // stdout pump for a turn the CLI opens on its own), so
-    // session-lifetime helpers (MCP servers, the permission bridge) accumulate
-    // into it and only work started during the turn is ever reported. Idle
-    // ticks scan nothing: with many chats open, a per-second process-table walk
-    // each — a `ps` spawn each off Linux — bought nothing between turns.
+    // stdout pump for a turn the CLI opens on its own) and added to when the
+    // CLI says `init`, so session-lifetime helpers (MCP servers, the permission
+    // bridge) accumulate into it and only work started during the turn is ever
+    // reported. Idle ticks scan nothing: with many chats open, a per-second
+    // walk each — a `ps` spawn each off Linux — bought nothing between turns.
     {
         let manager = Arc::clone(manager);
         let chat_id = options.chat_id.clone();
@@ -1872,15 +2375,8 @@ pub fn start(
                     }
                     continue;
                 }
-                let procs = group_processes(pid);
-                let mut fresh: Vec<&GroupProc> = {
-                    let baseline = baseline.lock();
-                    procs
-                        .iter()
-                        .filter(|p| !p.zombie && !baseline.contains(&p.pid))
-                        .collect()
-                };
-                fresh.sort_by_key(|x| std::cmp::Reverse(x.rank));
+                let procs = child_processes(pid);
+                let fresh = fresh_work(&procs, &baseline.lock());
                 // Everything running, newest first, for the pane that shows it
                 // all: a `$(...)` or `| grep` keeps the output file empty until
                 // the pipeline ends, and then the processes are the only news.
@@ -1991,7 +2487,17 @@ pub fn start(
         titled,
     };
     let status = chat.status(&options.chat_id, false, Vec::new());
-    manager.chats.lock().insert(options.chat_id.clone(), chat);
+    let mut chats = manager.chats.lock();
+    // Read under the lock a kill takes the chat out with: closed before this,
+    // and the kill found nothing to end, so it is ended here.
+    if turn.cancelled() {
+        let ending = manager.begin_ending(&options.chat_id, chat);
+        drop(chats);
+        manager.forget(&options.chat_id);
+        manager.end_behind(ending);
+        return Err(CLOSED_WHILE_STARTING.into());
+    }
+    chats.insert(options.chat_id.clone(), chat);
     Ok(status)
 }
 
@@ -2117,42 +2623,370 @@ mod tests {
         );
     }
 
+    /// Poll until `ready`, or fail saying what never happened.
+    fn wait_for(what: &str, ready: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !ready() {
+            assert!(Instant::now() < deadline, "never saw {what}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     /// Real processes: a shell that `setsid`s a child, as the CLI does for
-    /// each Bash call. The child must not survive the shell's teardown.
+    /// each Bash call. Returns the shell and that child's pid.
     #[cfg(target_os = "linux")]
-    #[test]
-    fn terminate_tree_reaches_a_setsid_child() {
+    fn shell_with_a_setsid_child() -> (Child, u32) {
         use std::os::unix::process::CommandExt;
-        let mut shell = Command::new("sh")
+        let shell = Command::new("sh")
             .args(["-c", "setsid sleep 30 & wait"])
             .process_group(0)
             .spawn()
             .expect("sh");
         let root = shell.id();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        let sleeper = loop {
-            if let Some(p) = group_processes(root).into_iter().find(|p| p.pgrp != root) {
-                break p.pid;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "setsid child never appeared"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(20));
+        let find = || {
+            under_root(root, &process_table())
+                .into_iter()
+                .find(|p| p.pgrp != root)
+                .map(|p| p.pid)
         };
-        terminate_tree(root);
+        wait_for("the setsid child", || find().is_some());
+        let sleeper = find().expect("setsid child");
+        (shell, sleeper)
+    }
+
+    /// The child must not survive the shell's teardown.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn signal_tree_reaches_a_setsid_child() {
+        let (mut shell, sleeper) = shell_with_a_setsid_child();
+        signal_tree(shell.id(), libc::SIGTERM, &process_table());
         let _ = shell.wait();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         // Gone, or a zombie waiting on init to reap it.
-        while std::fs::read_to_string(format!("/proc/{sleeper}/stat"))
-            .is_ok_and(|stat| !stat.contains(") Z "))
-        {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "setsid child survived"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(20));
+        wait_for("the setsid child gone", || {
+            !std::fs::read_to_string(format!("/proc/{sleeper}/stat"))
+                .is_ok_and(|stat| !stat.contains(") Z "))
+        });
+    }
+
+    /// The probe walks down from the CLI instead of reading every process.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn child_walk_matches_the_full_scan() {
+        let (mut shell, sleeper) = shell_with_a_setsid_child();
+        let root = shell.id();
+        let rows = |procs: Vec<GroupProc>| {
+            let mut rows: Vec<_> = procs
+                .iter()
+                .map(|p| (p.pid, p.ppid, p.pgrp, p.rank, p.started_ms))
+                .collect();
+            rows.sort_unstable();
+            rows
+        };
+        let walked = rows(under_root(root, &descendant_rows(root)));
+        let scanned = rows(under_root(root, &process_table()));
+        signal_tree(root, libc::SIGTERM, &process_table());
+        let _ = shell.wait();
+        assert!(walked.iter().any(|row| row.0 == sleeper), "{walked:?}");
+        assert_eq!(walked, scanned);
+    }
+
+    fn proc_started(pid: u32, rank: u64) -> GroupProc {
+        GroupProc {
+            pid,
+            ppid: 100,
+            pgrp: 100,
+            rank,
+            started_ms: 0,
+            zombie: false,
         }
+    }
+
+    /// A prompt sent right behind the spawn: the baseline is empty, and the MCP
+    /// server that comes up before `init` is not the turn's work.
+    #[test]
+    fn init_adds_helpers_started_after_the_send_to_the_baseline() {
+        assert!(is_init(&json!({ "type": "system", "subtype": "init" })));
+        assert!(!is_init(&json!({ "type": "system", "subtype": "status" })));
+        let at_send = HashSet::from([90]);
+        let server = proc_started(101, 1);
+        let baseline = with_helpers(&at_send, &[server]);
+        // Added to what the send saw, not in place of it.
+        assert_eq!(baseline, HashSet::from([90, 101]));
+        let running = [proc_started(90, 0), proc_started(101, 1)];
+        assert!(fresh_work(&running, &baseline).is_empty());
+    }
+
+    #[test]
+    fn work_started_after_init_is_still_reported() {
+        let baseline = with_helpers(&HashSet::new(), &[proc_started(101, 1)]);
+        let running = [
+            proc_started(101, 1),
+            proc_started(200, 2),
+            proc_started(201, 3),
+        ];
+        let fresh: Vec<u32> = fresh_work(&running, &baseline)
+            .iter()
+            .map(|p| p.pid)
+            .collect();
+        assert_eq!(fresh, [201, 200]);
+    }
+
+    /* ---------- teardown, on real processes ---------- */
+
+    /// A script standing in for the CLI, in a directory of its own.
+    ///
+    /// It says it is up by writing `up`, and the tests read what else it wrote.
+    /// Every script loops only while its own file is there, so a test that
+    /// fails leaves nothing running once the directory is dropped.
+    struct FakeCli {
+        dir: PathBuf,
+        program: String,
+    }
+
+    impl FakeCli {
+        fn new(name: &str, body: &str) -> Self {
+            let dir =
+                std::env::temp_dir().join(format!("mangouste-chats-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("temp dir");
+            let program = dir.join("cli").to_string_lossy().into_owned();
+            let script = format!("#!/bin/sh\n{body}\n");
+            // Written by a child, not here: another test forking while this
+            // process had the file open would make running it "text file busy".
+            let written = Command::new("sh")
+                .args(["-c", "printf %s \"$1\" > \"$2\" && chmod +x \"$2\"", "sh"])
+                .args([&script, &program])
+                .status()
+                .expect("sh");
+            assert!(written.success());
+            FakeCli { dir, program }
+        }
+
+        fn launch(
+            &self,
+            manager: &Arc<ChatManager>,
+            chat_id: &str,
+            fresh: bool,
+        ) -> Result<ChatStatus, String> {
+            let options = StartOptions {
+                chat_id: chat_id.into(),
+                cwd: self.dir.to_string_lossy().into_owned(),
+                ..options()
+            };
+            launch(manager, "main", options, fresh, &self.program)
+        }
+
+        /// Launch, and wait until the script has its traps in place.
+        fn up(&self, manager: &Arc<ChatManager>, chat_id: &str) -> ChatStatus {
+            let _ = std::fs::remove_file(self.dir.join("up"));
+            let status = self.launch(manager, chat_id, false).expect("launch");
+            wait_for("the script up", || self.dir.join("up").exists());
+            status
+        }
+
+        fn log(&self) -> String {
+            std::fs::read_to_string(self.dir.join("log")).unwrap_or_default()
+        }
+    }
+
+    impl Drop for FakeCli {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    /// Takes a moment over its shutdown, as the CLI does.
+    const SLOW_TO_LEAVE: &str = "echo start >> log
+trap 'sleep 0.3; echo end >> log; exit 0' TERM
+touch up
+while [ -e cli ]; do sleep 0.02; done";
+
+    /// Does not listen when asked to leave.
+    const DEAF: &str = "trap '' TERM
+touch up
+while [ -e cli ]; do sleep 0.02; done";
+
+    fn gone(pid: u32) -> bool {
+        unsafe { libc::kill(pid as i32, 0) != 0 }
+    }
+
+    #[test]
+    fn kill_lets_a_child_finish_its_term_handler() {
+        let manager = Arc::new(ChatManager::default());
+        let cli = FakeCli::new("term-handler", SLOW_TO_LEAVE);
+        let status = cli.up(&manager, "c1");
+        manager.kill("c1");
+        assert_eq!(cli.log(), "start\nend\n");
+        assert!(gone(status.pid.expect("pid")));
+        assert!(manager.ending.lock().is_empty());
+    }
+
+    #[test]
+    fn kill_escalates_on_a_child_that_ignores_term() {
+        let manager = Arc::new(ChatManager::default());
+        let cli = FakeCli::new("ignores-term", DEAF);
+        let status = cli.up(&manager, "c1");
+        let ending = manager.take("c1", None, None).unwrap().expect("a chat");
+        let started = Instant::now();
+        manager.end(&[ending], Duration::from_millis(200));
+        assert!(started.elapsed() >= Duration::from_millis(200));
+        assert!(gone(status.pid.expect("pid")));
+        assert!(manager.ending.lock().is_empty());
+    }
+
+    /// Two CLIs on one transcript is what the wait is for: the first one's last
+    /// line has to land before the second one starts.
+    #[test]
+    fn restart_waits_for_the_old_process() {
+        let manager = Arc::new(ChatManager::default());
+        let cli = FakeCli::new("restart", SLOW_TO_LEAVE);
+        let first = cli.up(&manager, "c1");
+        let second = cli.launch(&manager, "c1", true).expect("restart");
+        assert_ne!(first.instance, second.instance);
+        wait_for("the second start", || {
+            cli.log().matches("start").count() == 2
+        });
+        assert_eq!(cli.log(), "start\nend\nstart\n");
+        manager.kill("c1");
+    }
+
+    /// Another window asking in those seconds must not be told it is free.
+    #[test]
+    fn a_restarting_session_keeps_its_owner() {
+        const SESSION: &str = "2f8c1d40-0000-4000-8000-0000000000a1";
+        let manager = Arc::new(ChatManager::default());
+        let cli = FakeCli::new("restart-owner", SLOW_TO_LEAVE);
+        let chat_id = format!("chat|/r|{SESSION}");
+        cli.up(&manager, &chat_id);
+        assert_eq!(manager.owner_of_session(SESSION).as_deref(), Some("main"));
+        std::thread::scope(|scope| {
+            let restart = scope.spawn(|| {
+                let options = StartOptions {
+                    chat_id: chat_id.clone(),
+                    cwd: cli.dir.to_string_lossy().into_owned(),
+                    resume: Some(SESSION.into()),
+                    ..options()
+                };
+                launch(&manager, "main", options, true, &cli.program)
+            });
+            wait_for("the old process on its way out", || {
+                !manager.ending.lock().is_empty()
+            });
+            assert!(manager.chats.lock().is_empty());
+            assert_eq!(manager.owner_of_session(SESSION).as_deref(), Some("main"));
+            restart.join().expect("restart thread").expect("restart");
+        });
+        manager.kill(&chat_id);
+        assert_eq!(manager.owner_of_session(SESSION), None);
+    }
+
+    /// Two accounts with a copy of one session each: the last word belongs to
+    /// the copy the process was writing.
+    #[test]
+    fn a_transcript_is_looked_up_under_the_root_it_is_asked_of() {
+        let base = std::env::temp_dir().join(format!("mangouste-two-roots-{}", std::process::id()));
+        let path_in = |account: &str| base.join(account).join("-r").join("s.jsonl");
+        for account in ["a", "b"] {
+            let path = path_in(account);
+            std::fs::create_dir_all(path.parent().expect("dir")).expect("mkdir");
+            std::fs::write(&path, "{}\n").expect("write");
+        }
+        assert_eq!(transcript_in(&base.join("a"), "s"), Some(path_in("a")));
+        assert_eq!(transcript_in(&base.join("b"), "s"), Some(path_in("b")));
+        assert_eq!(transcript_in(&base.join("none"), "s"), None);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// The tab was closed and opened again: the kill has returned, the process
+    /// has not left.
+    #[test]
+    fn a_start_waits_for_a_closed_tabs_process() {
+        let manager = Arc::new(ChatManager::default());
+        let cli = FakeCli::new("reopen", SLOW_TO_LEAVE);
+        cli.up(&manager, "c1");
+        manager.kill_for("c1", None, "main").expect("kill");
+        assert_eq!(cli.log(), "start\n");
+        cli.launch(&manager, "c1", false).expect("start");
+        wait_for("the second start", || {
+            cli.log().matches("start").count() == 2
+        });
+        assert_eq!(cli.log(), "start\nend\nstart\n");
+        manager.kill("c1");
+    }
+
+    #[test]
+    fn a_tab_closed_while_it_starts_leaves_nothing_running() {
+        let manager = Arc::new(ChatManager::default());
+        let cli = FakeCli::new("closed-early", SLOW_TO_LEAVE);
+        cli.up(&manager, "c1");
+        manager.kill_for("c1", None, "main").expect("kill");
+        // Waits on the one above, and its tab goes before that is over.
+        let refused = std::thread::scope(|scope| {
+            let start = scope.spawn(|| cli.launch(&manager, "c1", false));
+            wait_for("the start in line", || !manager.starting.lock().is_empty());
+            manager.kill_for("c1", None, "main").expect("kill");
+            start.join().expect("start thread")
+        });
+        assert_eq!(refused.unwrap_err(), CLOSED_WHILE_STARTING);
+        assert!(manager.chats.lock().is_empty());
+        assert!(manager.starting.lock().is_empty());
+        manager.wait_gone(|_| true);
+        assert_eq!(cli.log(), "start\nend\n");
+    }
+
+    #[test]
+    fn a_second_start_attaches_to_the_first() {
+        let manager = Arc::new(ChatManager::default());
+        let cli = FakeCli::new("two-starts", SLOW_TO_LEAVE);
+        let statuses: Vec<ChatStatus> = std::thread::scope(|scope| {
+            let starts = [(); 2].map(|()| scope.spawn(|| cli.launch(&manager, "c1", false)));
+            starts
+                .into_iter()
+                .map(|start| start.join().expect("start thread").expect("start"))
+                .collect()
+        });
+        assert_eq!(statuses[0].pid, statuses[1].pid);
+        assert_eq!(statuses.iter().filter(|s| s.attached).count(), 1);
+        manager.kill_all(Instant::now());
+    }
+
+    /// Closing the last window: its own sweep has the chat out of the map and
+    /// is still reading the process table when the exit handler runs.
+    #[test]
+    fn kill_all_waits_for_a_chat_another_thread_is_ending() {
+        let manager = Arc::new(ChatManager::default());
+        let cli = FakeCli::new("exit-race", SLOW_TO_LEAVE);
+        let status = cli.up(&manager, "c1");
+        let ending = manager.take("c1", None, None).unwrap().expect("a chat");
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(150));
+                manager.end(&[ending], KILL_GRACE);
+            });
+            manager.kill_all(Instant::now() + Duration::from_secs(10));
+            assert_eq!(cli.log(), "start\nend\n");
+            assert!(gone(status.pid.expect("pid")));
+        });
+    }
+
+    /// Side by side, not one grace period after another.
+    #[test]
+    fn kill_all_ends_every_chat_against_one_deadline() {
+        let manager = Arc::new(ChatManager::default());
+        let clis: Vec<FakeCli> = (0..4)
+            .map(|n| FakeCli::new(&format!("deadline-{n}"), DEAF))
+            .collect();
+        let pids: Vec<u32> = clis
+            .iter()
+            .enumerate()
+            .map(|(n, cli)| cli.up(&manager, &format!("c{n}")).pid.expect("pid"))
+            .collect();
+        let started = Instant::now();
+        manager.kill_all(started + Duration::from_millis(400));
+        let took = started.elapsed();
+        assert!(took >= Duration::from_millis(400), "{took:?}");
+        assert!(took < Duration::from_millis(1200), "{took:?}");
+        assert!(pids.into_iter().all(gone));
     }
 
     #[test]
@@ -2173,7 +3007,7 @@ mod tests {
             row(300, 1, 300),   // unrelated
             row(400, 1, 100),   // reparented, still in the group
         ];
-        let mut pids: Vec<u32> = under_root(100, rows).iter().map(|p| p.pid).collect();
+        let mut pids: Vec<u32> = under_root(100, &rows).iter().map(|p| p.pid).collect();
         pids.sort_unstable();
         assert_eq!(pids, vec![101, 200, 201, 400]);
     }

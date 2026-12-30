@@ -20,6 +20,7 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   countsLabel,
   filesInScope,
+  patchKey,
   sameChanges,
   scopeOptions,
   scopeSince,
@@ -27,6 +28,7 @@ import {
   totals,
   type ChangeScope,
 } from "../lib/changes";
+import { coalesceLoads, type Loads } from "../lib/coalesceLoads";
 import { copyText } from "../lib/editing";
 import { RefreshIcon } from "../lib/icons";
 import { onSessionsChanged, revealPath, sessionChangePatch, sessionChanges } from "../lib/ipc";
@@ -140,38 +142,53 @@ export default function ChangesPane({ cwd, file, seenAtMs, visible }: ChangesPan
 
   /** Patch bytes, keyed by path *and* the state they were fetched at. */
   const patches = useRef(new Map<string, string>());
-
-  const load = useCallback(async () => {
-    try {
-      const next = await sessionChanges(cwd, file);
-      setError(null);
-      // Identity is what the list, the selection and the open patch are keyed
-      // on, so a poll that found nothing new must not produce a new object.
-      setChanges((current) => (sameChanges(current, next) ? current : next));
-    } catch (e) {
-      setError(String(e));
-    }
-  }, [cwd, file]);
+  /** Bumped by Refresh, to read the open patch again whatever its key says. */
+  const [reread, setReread] = useState(0);
+  /** The scans for the session on show, while the pane is on screen. */
+  const loads = useRef<Loads | null>(null);
 
   // Two triggers, and both are needed: the event fires when a scan notices the
   // transcript moved, which is most changes, and the timer covers the rest — a
-  // file written by a `Bash` call the transcript only records on completion.
+  // file written by a `Bash` call the transcript only records on completion. The
+  // event fires for every session's appends, so between them they can ask faster
+  // than a scan of a big change answers: hence one at a time.
   useEffect(() => {
     if (!visible) return;
-    void load();
+    const scans = coalesceLoads(
+      () => sessionChanges(cwd, file),
+      (next) => {
+        setError(null);
+        // Identity is what the list, the selection and the open patch are keyed
+        // on, so a poll that found nothing new must not produce a new object.
+        setChanges((current) => (sameChanges(current, next) ? current : next));
+      },
+      (e) => setError(String(e)),
+    );
+    loads.current = scans;
+    scans.request();
     setNow(Date.now());
     const timer = window.setInterval(() => {
       setNow(Date.now());
-      void load();
+      scans.request();
     }, POLL_MS);
     // Kept as the promise: a cleanup that runs before it resolves (a tab switch
     // flips `visible`) would otherwise find nothing to call and leak the listener.
-    const unlisten = onSessionsChanged(() => void load());
+    const unlisten = onSessionsChanged(() => scans.request());
     return () => {
+      // An answer still in flight is about the session or repo being left.
+      scans.cancel();
+      loads.current = null;
       window.clearInterval(timer);
       void unlisten.then((off) => off());
     };
-  }, [load, visible]);
+  }, [cwd, file, visible]);
+
+  /** Refresh, as asked for by hand: nothing already held is good enough. */
+  const refresh = useCallback(() => {
+    patches.current.clear();
+    setReread((n) => n + 1);
+    loads.current?.request();
+  }, []);
 
   const clock = useMemo(
     () => ({ turnStartMs: changes?.turnStartMs ?? 0, seenAtMs }),
@@ -211,17 +228,13 @@ export default function ChangesPane({ cwd, file, seenAtMs, visible }: ChangesPan
 
   const current = shown.find((entry) => entry.path === selected) ?? null;
   const base = changes?.base ?? "";
-  // Keyed on what the patch is *of*: the same path at the same baseline with the
-  // same counts is the same bytes, so a poll does not re-fetch it — and a write
-  // that moved the counts does.
-  const patchKey =
-    current === null
-      ? null
-      : [base, current.path, current.additions, current.deletions, current.lastTouchMs].join("|");
+  // Keyed on what the patch is *of*, down to the file's mtime and size, so a poll
+  // does not re-fetch it and any write to the file does. See `patchKey`.
+  const wantedPatch = current === null ? null : patchKey(base, current);
 
   useEffect(() => {
-    if (!visible || current === null || patchKey === null || base === "") return;
-    const cached = patches.current.get(patchKey);
+    if (!visible || current === null || wantedPatch === null || base === "") return;
+    const cached = patches.current.get(wantedPatch);
     if (cached !== undefined) {
       setPatch(cached);
       setPatchError(null);
@@ -231,7 +244,7 @@ export default function ChangesPane({ cwd, file, seenAtMs, visible }: ChangesPan
     void sessionChangePatch(cwd, base, current.path, current.untracked)
       .then((text) => {
         if (cancelled) return;
-        patches.current.set(patchKey, text);
+        patches.current.set(wantedPatch, text);
         // Oldest key first, which for a Map is insertion order.
         if (patches.current.size > PATCH_CACHE) {
           const oldest = patches.current.keys().next().value;
@@ -249,7 +262,7 @@ export default function ChangesPane({ cwd, file, seenAtMs, visible }: ChangesPan
     return () => {
       cancelled = true;
     };
-  }, [base, cwd, current, patchKey, visible]);
+  }, [base, cwd, current, wantedPatch, visible, reread]);
 
   const fileMenu = useCallback(
     (entry: ChangedFile): MenuEntry[] => [
@@ -257,9 +270,9 @@ export default function ChangesPane({ cwd, file, seenAtMs, visible }: ChangesPan
       { label: "Copy Path", run: () => void copyText(entry.path) },
       { label: "Reveal in File Manager", run: () => void revealPath(`${cwd}/${entry.path}`) },
       "separator",
-      { label: "Refresh", run: () => void load() },
+      { label: "Refresh", run: refresh },
     ],
-    [cwd, load],
+    [cwd, refresh],
   );
 
   const pick = useCallback((path: string) => {
@@ -285,7 +298,7 @@ export default function ChangesPane({ cwd, file, seenAtMs, visible }: ChangesPan
           >
             follow
           </button>
-          <button className="toggle-button icon-button" onClick={() => void load()} title="Refresh">
+          <button className="toggle-button icon-button" onClick={refresh} title="Refresh">
             <RefreshIcon />
           </button>
         </div>

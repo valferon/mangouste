@@ -282,6 +282,12 @@ export interface ChangedFile {
   lastTouchMs: number;
   /** Write-tool calls the session made on it. Zero for the same reason. */
   touches: number;
+  /**
+   * The file on disk as it was when it was listed, which is what tells two
+   * rewrites with the same line counts apart. Both zero once it is deleted.
+   */
+  mtimeMs: number;
+  size: number;
 }
 
 export interface RecapAgent {
@@ -483,6 +489,11 @@ export interface RepoStatus {
   upstream: string | null;
   ahead: number;
   behind: number;
+  /**
+   * The commit HEAD is at, which moves when nothing else here does. Null before
+   * the first commit, and only `git_tracking` fills it in.
+   */
+  head: string | null;
   files: FileStatus[];
 }
 

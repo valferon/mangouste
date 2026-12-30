@@ -31,6 +31,7 @@ import {
   RefreshIcon,
   SourceControlIcon,
 } from "../lib/icons";
+import { discardPrompt, isFolder, isUntracked } from "../lib/discardPrompt";
 import { copyText } from "../lib/editing";
 import { CHORD } from "../lib/keybindings";
 import { useMenu, type MenuEntry } from "../lib/menu";
@@ -100,10 +101,14 @@ type SectionKey = "staged" | "changes";
 /** What the branch popover is about to do with the branch you pick. */
 type BranchMode = "checkout" | "merge";
 
-/** A porcelain code with no index letter and a `?` is an untracked path. */
-function isUntracked(file: FileStatus): boolean {
-  return file.code.trim() === "??";
-}
+/**
+ * Rows a section draws before the rest wait behind a button, which adds as many
+ * again. Every untracked file is a row of its own, so one folder missing from a
+ * `.gitignore` can be thousands. The header still counts them all, and the
+ * section's own stage and discard still act on them all.
+ */
+const SECTION_ROWS = 300;
+const FIRST_ROWS: Record<SectionKey, number> = { staged: SECTION_ROWS, changes: SECTION_ROWS };
 
 /**
  * Working-tree status, staging, commit, sync and branch operations for the
@@ -140,6 +145,7 @@ export const GitPane = memo(function GitPane({
     staged: false,
     changes: false,
   });
+  const [rowLimit, setRowLimit] = useState(FIRST_ROWS);
   const [branchMode, setBranchMode] = useState<BranchMode | null>(null);
   const [branches, setBranches] = useState<BranchList | null>(null);
   const [branchFilter, setBranchFilter] = useState("");
@@ -210,6 +216,7 @@ export const GitPane = memo(function GitPane({
     // And the file list: until the new repo's status lands, the old one's rows
     // would offer stage and discard on paths that are resolved against `cwd`.
     setStatus(null);
+    setRowLimit(FIRST_ROWS);
   }, [cwd]);
 
   /**
@@ -253,7 +260,9 @@ export const GitPane = memo(function GitPane({
     () =>
       run("pull", async () => {
         const outcome = await gitPull(cwd);
-        onPulled?.(outcome);
+        // Not after a repo switch: the review is this repo's tab, and opening it
+        // would take the centre pane from the one now on screen.
+        if (cwdRef.current === cwd) onPulled?.(outcome);
         return outcome.output;
       }),
     [run, cwd, onPulled],
@@ -288,14 +297,7 @@ export const GitPane = memo(function GitPane({
   const discard = (files: FileStatus[]) => {
     const tracked = files.filter((f) => !isUntracked(f)).map((f) => f.path);
     const untracked = files.filter(isUntracked).map((f) => f.path);
-    const what =
-      files.length === 1 ? files[0].path : `${files.length} files`;
-    const deletes = untracked.length
-      ? `\n\n${untracked.length} untracked file(s) will be deleted.`
-      : "";
-    if (!window.confirm(`Discard changes in ${what}? This cannot be undone.${deletes}`)) {
-      return;
-    }
+    if (!window.confirm(discardPrompt(files))) return;
     void run("discard", () => gitDiscard(cwd, tracked, untracked));
   };
 
@@ -400,7 +402,11 @@ export const GitPane = memo(function GitPane({
           ? { label: "Unstage", disabled: busy !== null, run: () => unstage(indexPaths([file])) }
           : { label: "Stage", disabled: busy !== null, run: () => stage([file.path]) },
         !staged && {
-          label: isUntracked(file) ? "Delete Untracked File" : "Discard Changes",
+          label: !isUntracked(file)
+            ? "Discard Changes"
+            : isFolder(file)
+              ? "Delete Untracked Folder"
+              : "Delete Untracked File",
           danger: true,
           disabled: busy !== null,
           run: () => discard([file]),
@@ -505,7 +511,7 @@ export const GitPane = memo(function GitPane({
       key={`${staged ? "s" : "u"}:${file.path}`}
       className="row scm-row"
       data-tone={tone}
-      title={`${title} — ${moved}`}
+      title={`${title}: ${moved}`}
       onClick={() => void openFileDiff(file, staged)}
       onContextMenu={(event) => menu.openContextMenu(event, fileMenu(file, staged))}
     >
@@ -539,6 +545,26 @@ export const GitPane = memo(function GitPane({
       </div>
       <span className="status-code">{letter}</span>
     </div>
+    );
+  };
+
+  /** A section's rows up to its limit, and the way to the rest. */
+  const fileRows = (key: SectionKey, files: FileStatus[]) => {
+    const hidden = files.length - rowLimit[key];
+    return (
+      <>
+        {files.slice(0, rowLimit[key]).map((file) => fileRow(file, key === "staged"))}
+        {hidden > 0 && (
+          <button
+            className="history-more"
+            onClick={() =>
+              setRowLimit((limit) => ({ ...limit, [key]: limit[key] + SECTION_ROWS }))
+            }
+          >
+            Show {Math.min(hidden, SECTION_ROWS)} more ({hidden.toLocaleString()} not listed)
+          </button>
+        )}
+      </>
     );
   };
 
@@ -706,7 +732,7 @@ export const GitPane = memo(function GitPane({
         />
         <div className="commit-actions">
           <button
-            className="toggle-button commit-button"
+            className="button button-primary commit-button"
             disabled={!canCommit}
             title={
               stagedFiles.length === 0
@@ -719,7 +745,7 @@ export const GitPane = memo(function GitPane({
             Commit{stagedFiles.length > 0 ? ` (${stagedFiles.length})` : ""}
           </button>
           <button
-            className="toggle-button commit-button"
+            className="button commit-button"
             disabled={!canCommit}
             title={
               stagedFiles.length === 0
@@ -761,7 +787,7 @@ export const GitPane = memo(function GitPane({
                 <MinusIcon />
               </button>,
             )}
-            {!collapsed.staged && stagedFiles.map((file) => fileRow(file, true))}
+            {!collapsed.staged && fileRows("staged", stagedFiles)}
           </>
         )}
 
@@ -790,7 +816,7 @@ export const GitPane = memo(function GitPane({
                 </button>
               </>,
             )}
-            {!collapsed.changes && changedFiles.map((file) => fileRow(file, false))}
+            {!collapsed.changes && fileRows("changes", changedFiles)}
           </>
         )}
 

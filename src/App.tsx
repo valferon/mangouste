@@ -1,4 +1,14 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  Suspense,
+  lazy,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
+import { flushSync } from "react-dom";
 import { Resizer, usePersistentSize } from "./layout/Split";
 import { ChatPane, type ChatAnchor } from "./panes/ChatPane";
 import { Dashboard } from "./panes/Dashboard";
@@ -6,9 +16,12 @@ import { ExplorerStack } from "./panes/ExplorerStack";
 import { BranchStatus } from "./panes/BranchStatus";
 import { EditorFacts } from "./panes/EditorFacts";
 import { GitPane } from "./panes/GitPane";
-import { buildEntries, QuickOpen } from "./panes/QuickOpen";
+import { Palette } from "./panes/Palette";
 import { SearchPane } from "./panes/SearchPane";
 import { Settings, type SettingsSection } from "./panes/Settings";
+import { Sheet } from "./panes/Sheet";
+import { TabGlyph } from "./panes/TabGlyph";
+import { UnsavedFiles } from "./panes/UnsavedFiles";
 import { StatusPanel, type ChatStats } from "./panes/StatusPanel";
 import { SessionsPane } from "./panes/SessionsPane";
 import {
@@ -20,7 +33,7 @@ import { TerminalPane } from "./panes/TerminalPane";
 import { HistoryPane } from "./panes/HistoryPane";
 import { QuickPromptsPane } from "./panes/QuickPromptsPane";
 import ChangesPane from "./panes/ChangesPane";
-import { DiffView, FileView } from "./panes/Viewer";
+import { DiffView } from "./panes/Viewer";
 import { DebugLog } from "./panes/DebugLog";
 import { AboutDialog, ISSUES_URL, REPO_URL, ShortcutsDialog } from "./panes/HelpPanels";
 import { UpdateStatus, type UpdateActions } from "./panes/UpdatePanel";
@@ -60,11 +73,14 @@ import {
   shouldAlert,
   type AlertPrefs,
 } from "./lib/alerts";
+import { closeDecision, PROMPT_DRAFT, saveAll, unsavedName } from "./lib/closeGuard";
 import { clearDebug } from "./lib/debugLog";
 import { copyText } from "./lib/editing";
+import { consumeReveal } from "./lib/editorReveal";
 import { isUnder, repointPath } from "./lib/fileOps";
 import { baseName, resolvePath } from "./lib/paths";
 import {
+  ClearIcon,
   FilesIcon,
   FindReplaceIcon,
   HistoryIcon,
@@ -79,10 +95,36 @@ import {
 } from "./lib/icons";
 import { cronMatches, parseCron } from "./lib/cron";
 import {
+  promptOf,
+  sentAttempts,
+  staleAttempts,
+  wasTried,
+  withoutAttempts,
+  withoutTried,
+  withTried,
+  type Handoff,
+  type InFlight,
+  type Tried,
+} from "./lib/oneOffRuns";
+import {
+  attachSession,
+  readRuns,
+  recordRun,
+  skipped,
+  started,
+  writeRuns,
+  type RunEntry,
+} from "./lib/runLedger";
+import {
   dueOneOffs,
+  heldPrompt,
+  isTimed,
   newPromptId,
+  PROMPTS_CHANGED_EVENT,
+  PROMPTS_KEY,
   readPrompts,
   removePrompt,
+  toLocalInput,
   writePrompts,
   attemptKey,
   claimMinute,
@@ -106,8 +148,9 @@ import {
   type ControlRequest,
 } from "./lib/sessionControl";
 import { repoLabel } from "./lib/visitedRepos";
+import { blameShown, setBlameShown, subscribeBlame } from "./lib/blame";
 import { claimedByShell, runChord, type Command } from "./lib/commands";
-import type { MatchTarget } from "./lib/findInFile";
+import type { MatchTarget } from "./lib/matchTarget";
 import { CHORD, formatChord } from "./lib/keybindings";
 import { MenuProvider, useMenu } from "./lib/menu";
 import {
@@ -130,14 +173,19 @@ import {
 } from "./lib/persist";
 import { installPrimarySelectionBridge } from "./lib/primary";
 import { installUndoKeys } from "./lib/undoKeys";
+import { hasBeenSeen, noteShown, readShown } from "./lib/lastShown";
 import { retirableTabs, sessionsById } from "./lib/tabRetire";
 import { SessionFlagsProvider, useFlags } from "./lib/sessionFlagsContext";
 import { continueCwd, continuePrimer, nowStamp, type Thread } from "./lib/threads";
 import { ThreadsProvider, useThreads } from "./lib/threadsContext";
+import { COMMAND_PREFIX, LINE_PREFIX } from "./lib/paletteQuery";
+import { buildEntries } from "./lib/repoEntries";
+import { setWordWrap, subscribeWordWrap, wordWrap } from "./lib/wordWrap";
 import { SYSTEM, THEME_LIST, applyTheme, loadTheme, type Theme } from "./lib/theme";
 import {
   changesTabLabel,
   cleanStoredTabs,
+  pickFrontTab,
   restoreTab,
   storedTabId,
   closingOrder,
@@ -151,12 +199,16 @@ import {
 import type { ProjectGroup, PullOutcome, RepoInfo, SessionMeta } from "./lib/types";
 import {
   applyZoom,
+  CLOSE_GUARD_LEFT_OVER,
   closeWindow,
   DEFAULT_ZOOM,
+  forceCloseWindow,
+  guardClose,
   loadZoom,
   stepZoom,
   toggleFullScreen,
 } from "./lib/viewport";
+import { listenForOsDrops } from "./lib/dropTargets";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import {
   followActive,
@@ -189,6 +241,14 @@ import {
   windowName,
   windowTint,
 } from "./lib/windowScope";
+
+/**
+ * Loaded with the first file opened. The editor engine is a third of the code in
+ * this app, and a window that only runs sessions never needs it.
+ */
+const loadFileView = () => import("./panes/FileView");
+const FileView = lazy(loadFileView);
+
 
 /* Persisted keys all come from the catalogue in `lib/persist.ts`, so a reset or
    a migration can enumerate them without grepping for string literals. */
@@ -276,8 +336,24 @@ const noop = () => {};
 /** What the rail's remote-control button types into its terminal tab. */
 const REMOTE_CONTROL_LAUNCH = "claude remote-control";
 
+/**
+ * Write down what became of a scheduled prompt's run. The status line is gone by the next
+ * message, so the outcome is kept for the prompt's row in the sidebar as well.
+ */
+function noteRun(id: string, run: RunEntry): void {
+  const live = new Set(readPrompts().map((prompt) => prompt.id));
+  if (live.has(id)) writeRuns(recordRun(readRuns(), id, run, live));
+}
+
 /** How often the prompt schedule is checked. Runs are per minute. */
 const SCHEDULE_TICK_MS = 15_000;
+
+/**
+ * How often a one-off on its way out is checked for having been sent. Short,
+ * because it is still on the list until then, and an app quit in between would
+ * run it again at the next launch.
+ */
+const SENT_CHECK_MS = 250;
 
 /** Floor for the terminal panel, matching the size hook's own minimum. */
 const TERMINAL_MIN_HEIGHT = 80;
@@ -396,7 +472,15 @@ function Workbench() {
   const [repos, setRepos] = useState<RepoInfo[]>([]);
   /** Session groups lifted from the sidebar, so quick-open can rank by recency. */
   const [sessionGroups, setSessionGroups] = useState<ProjectGroup[]>([]);
-  const [quickOpen, setQuickOpen] = useState(false);
+  const wrapping = useSyncExternalStore(subscribeWordWrap, wordWrap, wordWrap);
+  const blaming = useSyncExternalStore(subscribeBlame, blameShown, blameShown);
+  /** The palette's opening text, or null while it is shut. */
+  const [palette, setPalette] = useState<string | null>(null);
+  /** A chord's second press closes what the first opened; another chord's changes it. */
+  const togglePalette = useCallback(
+    (prefix: string) => setPalette((open) => (open === prefix ? null : prefix)),
+    [],
+  );
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsSection, setSettingsSection] = useState<SettingsSection>("general");
   /** Settings on its Accounts section, for the Usage header's switcher. Stable: StatusPanel is memoised. */
@@ -825,6 +909,23 @@ function Workbench() {
     setRefitToken((token) => token + 1);
   }, [zoom]);
 
+  // Files dragged in from the desktop. One listener for the window: the event
+  // carries a position, and the pane under it (a chat) takes the paths.
+  useEffect(() => {
+    let off: (() => void) | null = null;
+    let gone = false;
+    void listenForOsDrops()
+      .then((unlisten) => {
+        if (gone) unlisten();
+        else off = unlisten;
+      })
+      .catch(() => {});
+    return () => {
+      gone = true;
+      off?.();
+    };
+  }, []);
+
   /**
    * The terminal panel's own actions, published upward.
    *
@@ -908,12 +1009,12 @@ function Workbench() {
     if (!was && terminalVisible) setRefitToken((token) => token + 1);
   }, [terminalVisible]);
 
-  const [leftWidth, resizeLeft] = usePersistentSize("mangouste.leftWidth", 300, 160, 700);
-  const [rightWidth, resizeRight] = usePersistentSize("mangouste.rightWidth", 300, 180, 700);
+  const [leftWidth, resizeLeft] = usePersistentSize(KEYS.state.leftWidth, 300, 160, 700);
+  const [rightWidth, resizeRight] = usePersistentSize(KEYS.state.rightWidth, 300, 180, 700);
   // Third element, not the hook's own `resize`: the panel is clamped against the
   // live column height below, which the hook's fixed [80,900] range cannot see.
   const [terminalHeight, , setTerminalHeight] = usePersistentSize(
-    "mangouste.terminalHeight",
+    KEYS.state.terminalHeight,
     260,
     80,
     900,
@@ -921,7 +1022,7 @@ function Workbench() {
   // A separate key, so each dock remembers the size it was last dragged to
   // rather than inheriting a height that means nothing as a width.
   const [terminalWidth, , setTerminalWidth] = usePersistentSize(
-    "mangouste.terminalWidth",
+    KEYS.state.terminalWidth,
     420,
     200,
     1200,
@@ -1037,8 +1138,12 @@ function Workbench() {
   useEffect(() => {
     if (!workspaceRoot) return;
     writeString(WORKSPACE_KEY, workspaceRoot);
+    // Two scans can answer out of order. One for a root no longer set would
+    // leave its repos listed under the new one, and in the caches below.
+    let cancelled = false;
     void discoverRepos(workspaceRoot)
       .then((found) => {
+        if (cancelled) return;
         // Before the git rows below: a plain directory is a repo too, as far as
         // a session started in one is concerned.
         for (const repo of found) aliasRepoRoot(repo.physical, repo.path);
@@ -1049,7 +1154,12 @@ function Workbench() {
         for (const repo of git) rememberRepoRoot(repo.path, repo.path);
         setRepos(git);
       })
-      .catch(() => setRepos([]));
+      .catch(() => {
+        if (!cancelled) setRepos([]);
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [workspaceRoot]);
 
   // Fall back to the first discovered repo when nothing is remembered.
@@ -1135,6 +1245,9 @@ function Workbench() {
           : tab,
       ),
     );
+    // A scheduled run was written down before its session had a name.
+    const named = attachSession(readRuns(), tabId, sessionId);
+    if (named) writeRuns(named);
   }, []);
 
   const handleChatStats = useCallback(
@@ -1167,6 +1280,26 @@ function Workbench() {
   useEffect(() => {
     tabsRef.current = tabs;
   }, [tabs]);
+
+  /**
+   * What the retirement sweep cannot read off a transcript: when each tab was
+   * last handed a turn, when it was last on screen, and which composers hold
+   * something typed. Refs, because nothing renders from them, and never stored,
+   * so the tabs a launch restores start with none of it and the launch sweep
+   * still clears the old ones.
+   */
+  const handedAtRef = useRef(new Map<string, number>());
+  const leftAtRef = useRef(new Map<string, number>());
+  const draftTabsRef = useRef(new Set<string>());
+  /** Stable, so the composer's reporting effect does not re-run per render. */
+  const handleHasDraft = useCallback((tabId: string, hasDraft: boolean) => {
+    if (hasDraft) draftTabsRef.current.add(tabId);
+    else draftTabsRef.current.delete(tabId);
+  }, []);
+  /** Turns on their way to a pane, by tab id. See `deliverDirect`. */
+  const [directRequests, setDirectRequests] = useState<Record<string, DirectRequest[]>>({});
+  /** One-offs handed to a pane that has not sent them yet, by `attemptKey`. */
+  const inFlightRef = useRef(new Map<string, InFlight>());
 
   /**
    * Coarse status per chat tab, for its dot.
@@ -1466,6 +1599,23 @@ function Workbench() {
   useEffect(() => {
     onScreenRef.current = pairLeft !== null && pairRight !== null ? [pairLeft, pairRight] : [];
   }, [pairLeft, pairRight]);
+  /** Every tab in front of you, and the moment one stops being. */
+  const lastShownRef = useRef<readonly string[]>([]);
+  useEffect(() => {
+    const shown = pairLeft !== null && pairRight !== null ? [pairLeft, pairRight] : [activeTab];
+    const left = lastShownRef.current.filter((id) => !shown.includes(id));
+    const now = Date.now();
+    for (const id of left) leftAtRef.current.set(id, now);
+    // By session as well, and stored: what was said while you were looking has
+    // been seen, which the sweep has to know after a relaunch too.
+    noteShown(
+      tabsRef.current.flatMap((tab) =>
+        tab.kind === "chat" && tab.sessionId !== null && left.includes(tab.id) ? [tab.sessionId] : [],
+      ),
+      now,
+    );
+    lastShownRef.current = shown;
+  }, [activeTab, pairLeft, pairRight]);
 
   // A tab closed out from under the pair takes the pair with it.
   useEffect(() => {
@@ -1600,24 +1750,15 @@ function Workbench() {
   useEffect(() => {
     if (!activeRepo) return;
     setTabs((current) => {
-      const mine = current.filter((tab) => tab.kind === "chat" && tab.cwd === activeRepo);
-      // Only the dashboard belongs to no repo, so switching repos — which the
-      // dashboard does when you click a row — must leave it in front. A file or
-      // diff tab from the repo being left is not shown any more, so holding
-      // focus on one would blank the centre pane.
-      const repoIndependent = (id: string) =>
-        current.some((tab) => tab.id === id && tab.kind === "dashboard");
-      if (mine.length > 0) {
-        setActiveTab((active) =>
-          repoIndependent(active) || mine.some((tab) => tab.id === active)
-            ? active
-            : mine[0].id,
-        );
-        return current;
-      }
-      const tab = newSessionTab(activeRepo);
-      setActiveTab((active) => (repoIndependent(active) ? active : tab.id));
-      return [...current, tab];
+      const hasChat = current.some((tab) => tab.kind === "chat" && tab.cwd === activeRepo);
+      const next = hasChat ? current : [...current, newSessionTab(activeRepo)];
+      // A tab from the repo being left is not shown any more, so holding focus
+      // on one would blank the centre pane. Anything this repo's strip does
+      // show keeps it: the dashboard, which switches repos when you click a
+      // row, and a file restored at launch, with a fresh chat minted beside it
+      // when the repo has none.
+      setActiveTab((active) => pickFrontTab(next, active, tabHistoryRef.current, activeRepo));
+      return next;
     });
   }, [activeRepo, newSessionTab]);
 
@@ -1676,6 +1817,16 @@ function Workbench() {
       else fileSaversRef.current.delete(path);
     },
     [],
+  );
+
+  /** The prompt being written in the sidebar: no tab holds it, but the window does. */
+  const handlePromptDirty = useCallback(
+    (dirty: boolean) => handleFileDirty(PROMPT_DRAFT, dirty),
+    [handleFileDirty],
+  );
+  const registerPromptSave = useCallback(
+    (save: (() => boolean) | null) => registerFileSave(PROMPT_DRAFT, save && (async () => save())),
+    [registerFileSave],
   );
 
   /**
@@ -1824,6 +1975,11 @@ function Workbench() {
     (path: string) => openFile(resolvePath(activeRepo, path, home), activeRepo),
     [openFile, activeRepo, home],
   );
+  /** The editor has made its jump. Kept, it would be made again on every reopen. */
+  const handleRevealed = useCallback(
+    (nonce: number) => setReveal((current) => consumeReveal(current, nonce)),
+    [],
+  );
   /** Open a file and land on the match the search pane was showing. */
   const openMatch = useCallback(
     (path: string, target: MatchTarget) => {
@@ -1831,6 +1987,37 @@ function Workbench() {
       setReveal({ ...target, path, nonce: (revealCounter.current += 1) });
     },
     [openFileHere],
+  );
+  /** A path clicked in a chat: the file, on the line the link named if it named one. */
+  const openFileAt = useCallback(
+    (path: string, line: number | null, column: number | null) => {
+      if (line === null) {
+        openFileHere(path);
+        return;
+      }
+      const at = column ?? 1;
+      openMatch(path, { line, column: at, endColumn: at, text: null });
+    },
+    [openFileHere, openMatch],
+  );
+  /**
+   * A folder clicked in a chat: its row in the Explorer, opened and scrolled to.
+   *
+   * Only the active repo's tree can show it; a folder outside goes to the
+   * system file manager, which is where the copy-paste used to end up anyway.
+   */
+  const [treeReveal, setTreeReveal] = useState<{ path: string; nonce: number } | null>(null);
+  const revealDirHere = useCallback(
+    (path: string) => {
+      if (!activeRepo || !isUnder(path, activeRepo)) {
+        void revealPath(path);
+        return;
+      }
+      setLeftCollapsed(false);
+      setSidebarView("explorer");
+      setTreeReveal((current) => ({ path, nonce: (current?.nonce ?? 0) + 1 }));
+    },
+    [activeRepo],
   );
   const showDiffHere = useCallback(
     (title: string, patch: string) => showDiff(title, patch, activeRepo),
@@ -1917,6 +2104,26 @@ function Workbench() {
       // Outside the updater, which React may run twice: dropping the id is
       // idempotent, but so is every other side effect that was moved out here.
       tabHistoryRef.current = tabHistoryRef.current.filter((seen) => seen !== id);
+      handedAtRef.current.delete(id);
+      leftAtRef.current.delete(id);
+      draftTabsRef.current.delete(id);
+      // A turn the pane never sent goes with it. Kept, it would be sent out of
+      // nowhere the next time the session is opened, and a one-off run again
+      // meanwhile would then go twice. The one-off itself is still listed.
+      setDirectRequests((current) => {
+        if (!(id in current)) return current;
+        const { [id]: _, ...rest } = current;
+        return rest;
+      });
+      const sent = new Set(sentAttempts(inFlightRef.current));
+      for (const [attempt, handoff] of [...inFlightRef.current]) {
+        if (handoff.pane !== id) continue;
+        inFlightRef.current.delete(attempt);
+        // Its row said it ran when it was handed over, and it did not go out.
+        if (!sent.has(attempt)) {
+          noteRun(promptOf(attempt), skipped(new Date(), "tab closed before it was sent"));
+        }
+      }
       setTabs((current) => {
         const next = current.filter((tab) => tab.id !== id);
         if (activeTabRef.current !== id) return next;
@@ -1945,7 +2152,7 @@ function Workbench() {
   );
 
   /**
-   * File tab whose close is waiting on an answer about its unsaved buffer.
+   * File tab whose close is waiting on an answer about its unsaved edits.
    *
    * An in-app prompt rather than the dialog plugin's `ask`, which only has two
    * buttons: dropping edits, keeping them, and keeping the tab open are three
@@ -1972,12 +2179,62 @@ function Workbench() {
       const save = fileSaversRef.current.get(path);
       setClosePrompt(null);
       // A save that failed — a conflict, a read-only file — leaves the tab up
-      // with its editor showing why. Closing anyway would hide the reason.
-      if (save && !(await save().catch(() => false))) return;
+      // with its editor showing why, and in front, since it need not have been.
+      // Closing anyway would hide the reason.
+      if (save && !(await save().catch(() => false))) {
+        setActiveTab(id);
+        return;
+      }
       forceCloseTab(id);
     },
     [forceCloseTab],
   );
+
+  /**
+   * Files the window was asked to close over with unsaved edits in them, while
+   * the prompt about them is up.
+   */
+  const [exitPrompt, setExitPrompt] = useState<string[] | null>(null);
+  const exitPromptRef = useRef<HTMLDivElement>(null);
+
+  /** Whether the window has to stay open for an answer about unsaved files. */
+  const holdClose = useCallback((): boolean => {
+    const decision = closeDecision(dirtyFilesRef.current);
+    if (decision.close) return false;
+    // Drawn before this returns, so that what holds the window is a prompt on
+    // screen and not the intention to show one: if it could not be drawn there
+    // would be nothing to answer, and no way out of the window.
+    flushSync(() => setExitPrompt(decision.files));
+    if (exitPromptRef.current === null) return false;
+    // Rust takes a window out of the schedule and control election on the close
+    // request itself. This one is staying, so it goes back in.
+    void claimControl().catch(() => {});
+    return true;
+  }, []);
+
+  // File ▸ Exit and the window's own button both arrive as a close request.
+  const anyDirty = useMemo(() => !closeDecision(dirtyFiles).close, [dirtyFiles]);
+  const guarded = anyDirty || CLOSE_GUARD_LEFT_OVER;
+  useEffect(() => (guarded ? guardClose(holdClose) : undefined), [guarded, holdClose]);
+
+  /** "Save all and exit": the window only goes if every write landed. */
+  const saveAllAndExit = useCallback(async (files: string[]) => {
+    setExitPrompt(null);
+    const left = await saveAll(files, (path) => fileSaversRef.current.get(path));
+    if (left.length === 0) {
+      await forceCloseWindow();
+      return;
+    }
+    // The first editor that refused is brought forward: it says why.
+    if (left[0] === PROMPT_DRAFT) {
+      setSidebarView("prompts");
+      setLeftCollapsed(false);
+    }
+    const tab = tabsRef.current.find((open) => open.id === `file:${left[0]}`);
+    if (tab?.kind === "file") setActiveRepo(tab.cwd);
+    if (tab) setActiveTab(tab.id);
+    setSystemMessage(`Not closed: ${left.length === 1 ? unsavedName(left[0]) : `${left.length} edits`} could not be saved.`);
+  }, []);
 
   /**
    * Follow a renamed or moved path with whatever is open over it.
@@ -2060,22 +2317,27 @@ function Workbench() {
    *
    * Riding on `sessionGroups` rather than a timer of its own, because that is
    * already the sweep: the sessions pane rescans every 15 seconds and on every
-   * `sessions://changed`, and the scan is where the watermarks come from. So
+   * `sessions://changed`, and the scan is where the watermarks come from. (One
+   * that found nothing new gets here only every half minute or so.) So
    * this runs once shortly after launch, when the strip a restored window puts
    * up is at its most stale, and then keeps running — a window left open for a
    * day would otherwise re-accumulate exactly what the launch sweep cleared.
    *
    * The two predicates are dependencies in their own right, and are the reason
    * this does not depend on `flags` whole: both are memoised on their own map,
-   * so archiving a session sweeps on that commit instead of waiting up to 15
-   * seconds for the next scan, while the read/unread marks — which churn as you
-   * click through the rail — do not re-arm anything.
+   * so archiving a session sweeps on that commit instead of waiting for the
+   * next scan, while the read/unread marks — which churn as you
+   * click through the rail — do not re-arm anything. The sweep does read them,
+   * through a ref, so a session marked read goes on the next scan.
    *
    * `forceCloseTab` and not `closeTab`: the guard `closeTab` adds is the unsaved
    * -buffer prompt, which only file tabs can trigger and `retirableTabs` never
    * returns one. Going through it would only add a branch that cannot be taken.
    */
+  const flagsRef = useRef(flags);
+  flagsRef.current = flags;
   useEffect(() => {
+    const shown = readShown();
     const stale = retirableTabs({
       tabs: tabsRef.current,
       sessions: sessionsById(sessionGroups),
@@ -2083,6 +2345,17 @@ function Workbench() {
       onScreen: onScreenRef.current,
       isPinned: flags.isPinned,
       isArchived: flags.isArchived,
+      isSeen: (session) =>
+        hasBeenSeen({
+          lastActivityMs: session.lastActivityMs,
+          reviewed: flagsRef.current.isReviewed(session),
+          markedUnread: flagsRef.current.isMarkedUnread(session.id),
+          seenAt: flagsRef.current.seenAt(session.id),
+          shownAt: shown[session.id],
+        }),
+      handedAt: handedAtRef.current,
+      leftAt: leftAtRef.current,
+      hasDraft: (tabId) => draftTabsRef.current.has(tabId),
       now: Date.now(),
     });
     for (const id of stale) forceCloseTab(id);
@@ -2312,20 +2585,22 @@ function Workbench() {
    * single slot would let the second request overwrite the first before its
    * pane had rendered it.
    */
-  const deliverPrompt = useCallback((tabId: string, text: string, submit: boolean) => {
+  const deliverPrompt = useCallback((tabId: string, text: string, submit: boolean): Handoff => {
     pasteTokenRef.current += 1;
     const request = { token: pasteTokenRef.current, text, submit };
+    handedAtRef.current.set(tabId, Date.now());
     setPasteRequests((current) => ({ ...current, [tabId]: request }));
+    return { pane: tabId, channel: "paste", token: request.token };
   }, []);
   /**
    * Send a turn into a pane without going through its composer, warming the
    * pane first if it was restored and never shown: a cold pane spawns nothing,
    * so the turn would wait for a click that may never come.
    */
-  const [directRequests, setDirectRequests] = useState<Record<string, DirectRequest[]>>({});
-  const deliverDirect = useCallback((tabId: string, text: string) => {
+  const deliverDirect = useCallback((tabId: string, text: string): Handoff => {
     pasteTokenRef.current += 1;
     const request = { token: pasteTokenRef.current, text };
+    handedAtRef.current.set(tabId, Date.now());
     setDirectRequests((current) => ({
       ...current,
       [tabId]: [...(current[tabId] ?? []), request].slice(-DIRECT_KEEP),
@@ -2335,6 +2610,15 @@ function Workbench() {
       const next = new Set(current);
       next.delete(tabId);
       return next;
+    });
+    return { pane: tabId, channel: "direct", token: request.token };
+  }, []);
+  /** Take back a turn its pane has not sent. The pane reads its list again before each. */
+  const withdrawDirect = useCallback(({ pane, token }: Handoff) => {
+    setDirectRequests((current) => {
+      const queued = current[pane];
+      if (!queued?.some((request) => request.token === token)) return current;
+      return { ...current, [pane]: queued.filter((request) => request.token !== token) };
     });
   }, []);
   /** Mirror of the rail's scan, for lookups from timers and event handlers. */
@@ -2348,7 +2632,8 @@ function Workbench() {
    * Lands in the tab already holding the session when there is one, and
    * otherwise reopens it in a tab behind whatever is in front. Either way it is
    * a turn of its own, so a half-typed message in that composer stays put.
-   * Returns where it went, or why it could not.
+   * Returns where it went, or why it could not. "Went" is handed to the pane:
+   * the turn is sent once `claude` is up, which `handoff` is how to ask about.
    *
    * Not into a session another window is running. A tab here would be refused
    * its start (one owner per session), after this had already answered "sent":
@@ -2382,14 +2667,14 @@ function Workbench() {
         surface: "chat",
       };
       if (!open) setTabs((current) => (current.some((t) => t.id === tab.id) ? current : [...current, tab]));
-      deliverDirect(tab.id, text);
+      const handoff = deliverDirect(tab.id, text);
       if (focus) {
         void repoRoot(cwd).then((root) => {
           setActiveRepo(root);
           setActiveTab(tab.id);
         });
       }
-      return { ok: true as const, cwd };
+      return { ok: true as const, cwd, handoff };
     },
     [deliverDirect],
   );
@@ -2399,6 +2684,9 @@ function Workbench() {
       if (prompt.session) {
         const ran = await runInSession(prompt.session, prompt.text, prompt.project, true);
         if (!ran.ok) setSystemMessage(`“${prompt.label}” not sent: ${ran.error}.`);
+        else if (isTimed(prompt)) {
+          noteRun(prompt.id, started(new Date(), ran.handoff.pane, prompt.session));
+        }
         return;
       }
       if (activeChat && !prompt.newSession) {
@@ -2418,7 +2706,7 @@ function Workbench() {
         ...newSessionTab(root),
         sessionId: null,
         surface: "chat",
-        ...spawnModeOf(prompt.newSession ? promptSpawnMode(prompt, permissionMode, false) : undefined),
+        ...spawnModeOf(prompt.newSession ? promptSpawnMode(prompt, permissionMode) : undefined),
       };
       setTabs((current) => [...current, tab]);
       setActiveTab(tab.id);
@@ -2426,17 +2714,29 @@ function Workbench() {
       // pane is up. One that only landed here because nothing was in front is
       // left as a draft: nobody chose to start a session with it.
       deliver(tab.id, prompt.newSession && prompt.submit);
+      // Run by hand is run: its row must not go on saying it has not been today.
+      if (isTimed(prompt)) noteRun(prompt.id, started(new Date(), tab.id, tab.sessionId));
     },
     [activeChat, activeRepo, newSessionTab, deliverPrompt, runInSession, permissionMode],
   );
   const handleRunPrompt = useCallback(
-    (prompt: QuickPrompt) => void runPrompt(prompt),
+    (prompt: QuickPrompt) => {
+      // Still listed until its pane sends it, and a click would send it twice.
+      if (inFlightRef.current.has(attemptKey(prompt))) {
+        setSystemMessage(
+          `“${prompt.label}” is waiting in its session, and goes out once claude is running there.`,
+        );
+        return;
+      }
+      void runPrompt(prompt);
+    },
     [runPrompt],
   );
-  /** Recent repos first, then every other one, as the quick-open lists them. */
+  /** Recent repos first, then every other one, as the palette lists them. */
+  const repoEntries = useMemo(() => buildEntries(sessionGroups, repos), [sessionGroups, repos]);
   const promptProjects = useMemo(
-    () => buildEntries(sessionGroups, repos).map(({ path, label }) => ({ path, label })),
-    [sessionGroups, repos],
+    () => repoEntries.map(({ path, label }) => ({ path, label })),
+    [repoEntries],
   );
   const pasteRequestFor = (tabId: string): PasteRequest | null => pasteRequests[tabId] ?? null;
 
@@ -2446,9 +2746,11 @@ function Workbench() {
    * must not pull the workbench out from under a half-typed message; the run
    * shows up in the rail like any other session, and the status line says so.
    */
-  /** True when the run went somewhere; false when it was skipped, and why is on the status line. */
+  /** What the run was handed to; null when it was skipped, and why is on the status line. */
   const runScheduled = useCallback(
-    async (prompt: QuickPrompt): Promise<boolean> => {
+    async (prompt: QuickPrompt): Promise<Handoff | null> => {
+      const note = (run: RunEntry) => noteRun(prompt.id, run);
+      const now = new Date();
       if (prompt.session) {
         const ran = await runInSession(prompt.session, prompt.text, prompt.project, false);
         setSystemMessage(
@@ -2456,26 +2758,43 @@ function Workbench() {
             ? `Scheduled “${prompt.label}” sent to its session in ${repoLabel(ran.cwd)}.`
             : `Scheduled “${prompt.label}” skipped: ${ran.error}.`,
         );
-        return ran.ok;
+        note(ran.ok ? started(now, ran.handoff.pane, prompt.session) : skipped(now, ran.error));
+        return ran.ok ? ran.handoff : null;
       }
       const where = prompt.project ?? activeRepo;
       if (!where) {
         setSystemMessage(`Scheduled “${prompt.label}” skipped: no repo to run it in.`);
-        return false;
+        note(skipped(now, "no repo to run it in"));
+        return null;
       }
       const root = await repoRoot(where);
       const tab: ChatTab = {
         ...newSessionTab(root),
         sessionId: null,
         surface: "chat",
-        ...spawnModeOf(promptSpawnMode(prompt, permissionMode, true)),
+        ...spawnModeOf(promptSpawnMode(prompt, permissionMode)),
       };
       setTabs((current) => [...current, tab]);
-      deliverPrompt(tab.id, prompt.text, true);
+      // Not through the composer. What lands there counts as delivered while
+      // `claude` is still starting, and a start that failed, a tab closed or a
+      // key typed in it meanwhile lost a prompt already off the list.
+      const handoff = deliverDirect(tab.id, prompt.text.trim());
       setSystemMessage(`Scheduled “${prompt.label}” started in ${repoLabel(root)}.`);
-      return true;
+      note(started(now, tab.id, tab.sessionId));
+      return handoff;
     },
-    [activeRepo, newSessionTab, deliverPrompt, runInSession, permissionMode],
+    [activeRepo, newSessionTab, deliverDirect, runInSession, permissionMode],
+  );
+  /** The session a scheduled run went to, from its row in the sidebar. */
+  const openRunSession = useCallback(
+    (sessionId: string) => {
+      const meta = sessionGroupsRef.current
+        .flatMap((group) => group.sessions)
+        .find((session) => session.id === sessionId);
+      if (meta) handleResume(meta);
+      else setSystemMessage("That run's session is not in the Sessions list: archived, deleted, or not scanned yet.");
+    },
+    [handleResume],
   );
   const runScheduledRef = useRef(runScheduled);
   useEffect(() => {
@@ -2491,16 +2810,61 @@ function Workbench() {
    * No catch-up for cron: a run whose minute passed while the app was closed
    * or the machine asleep is skipped, not replayed late, the way cron itself
    * does. A one-off is the exception: it runs late rather than never, and is
-   * removed from the list once it has gone somewhere. One that could not run
-   * (its session is in a terminal tab, its repo unknown) stays listed as "due
-   * now" and is tried again at the next launch, not on every tick, unless it
-   * is edited first: see `attemptKey`.
+   * removed from the list once its pane has sent it. One that could not run
+   * (its session is in a terminal tab, its repo unknown, `claude` never came
+   * up) stays listed as "due now" and is tried again at the next launch, not on
+   * every tick, unless it is edited first: see `wasTried`. One whose editor
+   * is open with unsaved changes waits for the edit.
+   *
+   * A paused prompt never runs, and its missed minutes are gone like any other.
+   * A one-off resumed after its time is simply late, so it runs on the next tick.
    */
-  const triedOnceRef = useRef(new Set<string>());
+  const triedRef = useRef<Tried>(new Map());
+  /** Attempts being handed over right now, before there is a hand-off to record. */
+  const startingRef = useRef(new Set<string>());
   useEffect(() => {
     // Every window keeps the timer and asks on each tick, because the role
     // moves: close `main` with a second window open and that one takes over.
     let warned = false;
+    let sentTimer: number | null = null;
+    // Runs only while something is in flight, and takes a one-off off the list
+    // when its pane has sent it. One changed before that is taken back from the
+    // pane instead, and is due again as it now stands.
+    const settleSent = () => {
+      sentTimer = null;
+      const sent = sentAttempts(inFlightRef.current);
+      if (sent.length > 0) {
+        writePrompts(withoutAttempts(readPrompts(), sent));
+        for (const attempt of sent) inFlightRef.current.delete(attempt);
+      }
+      for (const attempt of staleAttempts(inFlightRef.current, readPrompts(), heldPrompt())) {
+        const waiting = inFlightRef.current.get(attempt);
+        inFlightRef.current.delete(attempt);
+        triedRef.current = withoutTried(triedRef.current, [attempt]);
+        if (!waiting) continue;
+        withdrawDirect(waiting);
+        // Its row said it ran when it was handed over, and it did not go out.
+        noteRun(promptOf(attempt), skipped(new Date(), "changed before it was sent"));
+      }
+      watchSent();
+    };
+    const watchSent = () => {
+      if (sentTimer !== null || inFlightRef.current.size === 0) return;
+      sentTimer = window.setTimeout(settleSent, SENT_CHECK_MS);
+    };
+    // Pausing one that could not run and resuming it is asking for another go,
+    // however quickly the two follow each other. One still on its way out is
+    // `settleSent`'s to take back first, or it would go twice.
+    const forgetPaused = () => {
+      const paused = readPrompts().filter((prompt) => prompt.paused).map(attemptKey);
+      triedRef.current = withoutTried(
+        triedRef.current,
+        paused.filter((attempt) => !inFlightRef.current.has(attempt)),
+      );
+    };
+    const onStorage = (event: StorageEvent) => event.key === PROMPTS_KEY && forgetPaused();
+    window.addEventListener(PROMPTS_CHANGED_EVENT, forgetPaused);
+    window.addEventListener("storage", onStorage);
     const tick = () => {
       void isControlWindow()
         .then((owns) => {
@@ -2517,25 +2881,35 @@ function Workbench() {
     const runDue = () => {
       const now = new Date();
       const minute = Math.floor(now.getTime() / 60_000);
-      for (const prompt of dueOneOffs(readPrompts(), now)) {
+      for (const prompt of dueOneOffs(readPrompts(), now, heldPrompt())) {
         // By what was tried, not by id: an edit after a failed attempt is a
         // new thing to try.
         const attempt = attemptKey(prompt);
-        if (triedOnceRef.current.has(attempt)) continue;
-        triedOnceRef.current.add(attempt);
-        void runScheduledRef.current(prompt).then((ran) => {
-          if (ran) writePrompts(removePrompt(readPrompts(), prompt.id));
-        });
+        if (wasTried(triedRef.current, prompt)) continue;
+        // Reworded while the old text is on its way: `settleSent` takes that
+        // back first, and the next tick sends this one.
+        if (inFlightRef.current.has(attempt) || startingRef.current.has(attempt)) continue;
+        triedRef.current = withTried(triedRef.current, prompt);
+        startingRef.current.add(attempt);
+        void runScheduledRef
+          .current(prompt)
+          .then((handoff) => {
+            if (handoff === null) return;
+            inFlightRef.current.set(attempt, { ...handoff, text: prompt.text });
+            watchSent();
+          })
+          .finally(() => startingRef.current.delete(attempt));
       }
       const prompts = readPrompts();
       const liveIds = new Set(prompts.map((prompt) => prompt.id));
       for (const prompt of prompts) {
-        if (!prompt.schedule) continue;
+        if (!prompt.schedule || prompt.paused) continue;
         const parsed = parseCron(prompt.schedule);
         if (!parsed.ok || !cronMatches(parsed.cron, now)) continue;
         // Claimed in the shared store, not this window's memory: a window that
         // takes the schedule over mid-minute sees what the last one fired.
-        const claimed = claimMinute(readFired(), prompt.id, minute, liveIds);
+        const local = parsed.cron.hourAny ? null : toLocalInput(now.toISOString());
+        const claimed = claimMinute(readFired(), prompt.id, minute, liveIds, local);
         if (claimed === null) continue;
         writeFired(claimed);
         void runScheduledRef.current(prompt);
@@ -2545,7 +2919,14 @@ function Workbench() {
     // timer is throttled in a hidden window.
     const timer = window.setInterval(tick, SCHEDULE_TICK_MS);
     tick();
-    return () => window.clearInterval(timer);
+    // Picks up what an earlier run of this effect left in flight.
+    watchSent();
+    return () => {
+      window.removeEventListener(PROMPTS_CHANGED_EVENT, forgetPaused);
+      window.removeEventListener("storage", onStorage);
+      window.clearInterval(timer);
+      if (sentTimer !== null) window.clearTimeout(sentTimer);
+    };
   }, []);
 
   /**
@@ -2685,8 +3066,7 @@ function Workbench() {
   const activeFile = currentTab?.kind === "file" ? currentTab : null;
 
   const saveActiveFile = useCallback(() => {
-    if (!activeFile) return;
-    void fileSaversRef.current.get(activeFile.path)?.();
+    if (activeFile) void fileSaversRef.current.get(activeFile.path)?.();
   }, [activeFile]);
 
   const formatActiveFile = useCallback(() => {
@@ -2875,12 +3255,18 @@ function Workbench() {
       },
       {
         id: ID.openRecent,
-        label: "Open Recent…",
+        label: "Open Repo or File…",
         chord: CHORD.quickOpen,
         // A toggle, as the chord has always been: Ctrl+P closes the palette it
         // opened. The menu row reads as "open", and opening an open palette is
         // the one case where that differs — worth it to keep the chord honest.
-        run: () => setQuickOpen((open) => !open),
+        run: () => togglePalette(""),
+      },
+      {
+        id: ID.commandPalette,
+        label: "Command Palette…",
+        chord: CHORD.commandPalette,
+        run: () => togglePalette(COMMAND_PREFIX),
       },
       { id: ID.openRepo, label: "Open Repository…", run: () => void openRepoFromDisk() },
       {
@@ -2914,6 +3300,15 @@ function Workbench() {
       },
       { id: ID.exit, label: "Exit", run: () => void closeWindow() },
 
+      {
+        id: ID.goToLine,
+        label: "Go to Line…",
+        chord: CHORD.goToLine,
+        // Ctrl+G is readline's abort.
+        shellFirst: true,
+        disabled: !activeFile,
+        run: () => togglePalette(LINE_PREFIX),
+      },
       {
         id: ID.formatDocument,
         label: "Format Document",
@@ -2951,6 +3346,21 @@ function Workbench() {
         chord: CHORD.dashboard,
         checked: activeTab === DASHBOARD_TAB,
         run: openDashboard,
+      },
+      {
+        id: ID.wordWrap,
+        label: "Word Wrap",
+        chord: CHORD.wordWrap,
+        checked: wrapping,
+        disabled: !activeFile,
+        run: () => setWordWrap(!wrapping),
+      },
+      {
+        id: ID.blame,
+        label: "Git Blame",
+        checked: blaming,
+        disabled: !activeFile,
+        run: () => setBlameShown(!blaming),
       },
       {
         id: ID.toggleSidebar,
@@ -3108,9 +3518,21 @@ function Workbench() {
       splitOnScreen,
       splitSessionRight,
       unsplitSessions,
+      togglePalette,
+      wrapping,
+      blaming,
     ],
   );
 
+  /** What the palette offers: everything but the rows that would open it again. */
+  const paletteCommands = useMemo(
+    () => commands.filter(({ id }) => id !== ID.openRecent && id !== ID.commandPalette),
+    [commands],
+  );
+  const openFilePaths = useMemo(
+    () => visibleTabs.flatMap((tab) => (tab.kind === "file" ? [tab.path] : [])),
+    [visibleTabs],
+  );
   const barMenus = useMemo(() => buildBarMenus(commands), [commands]);
   const viewMenu = useCallback(() => viewEntries(commands), [commands]);
 
@@ -3149,11 +3571,13 @@ function Workbench() {
    */
   const renderTab = (tab: Tab) => {
     const label = tab.kind === "chat" ? chatLabel(tab) : tab.label;
+    const dirty = tab.kind === "file" && Boolean(dirtyFiles[tab.path]);
     return (
       <div
         key={tab.id}
         className="tab"
         data-kind={tab.kind}
+        data-dirty={dirty || undefined}
         data-active={tab.id === activeTab}
         data-dragging={dragTab === tab.id}
         data-drop={dropHint?.id === tab.id ? dropHint.side : undefined}
@@ -3230,11 +3654,7 @@ function Workbench() {
             ❯
           </span>
         )}
-        {tab.kind === "file" && dirtyFiles[tab.path] && (
-          <span className="tab-dirty" title="Unsaved changes">
-            ●
-          </span>
-        )}
+        <TabGlyph tab={tab} />
         {renaming?.id === tab.id ? (
           <input
             className="tab-rename-input"
@@ -3279,12 +3699,13 @@ function Workbench() {
         )}
         <span
           className="close"
+          title={dirty ? "Unsaved changes. Click to close" : `Close (${formatChord(CHORD.closeTab)})`}
           onClick={(event) => {
             event.stopPropagation();
             closeTab(tab.id);
           }}
         >
-          ×
+          <ClearIcon />
         </span>
       </div>
     );
@@ -3300,8 +3721,8 @@ function Workbench() {
         <MenuBar menus={barMenus} />
         <button
           className="repo-button"
-          onClick={() => setQuickOpen(true)}
-          title="Open recent (Ctrl+P)"
+          onClick={() => setPalette("")}
+          title="Open a repo or file"
         >
           {/* `pop()` on a split never returns undefined, only "" — so `||`. */}
           <span className="repo-name">{activeRepo.split("/").pop() || "select a repo"}</span>
@@ -3328,6 +3749,7 @@ function Workbench() {
                 aria-selected={active}
                 aria-label={label}
                 data-active={active}
+                data-dirty={(view === "prompts" && dirtyFiles[PROMPT_DRAFT]) || undefined}
                 onClick={() => toggleSidebarView(view)}
                 title={`${label} (${formatChord(hint)})`}
               >
@@ -3402,10 +3824,12 @@ function Workbench() {
                   onOpenFile={openFileHere}
                   onSearchIn={searchIn}
                   selectedPath={selectedFile}
+                  revealRequest={treeReveal}
                   onPathRenamed={handlePathRenamed}
                   onPathDeleted={handlePathDeleted}
                   hasUnsavedEdits={hasUnsavedEdits}
                   refreshToken={gitRefresh}
+                  visible={sidebarView === "explorer" && !leftCollapsed}
                 />
               </PaneBoundary>
             )}
@@ -3453,6 +3877,10 @@ function Workbench() {
                 onRun={handleRunPrompt}
                 target={activeChat ? chatLabel(activeChat) : null}
                 projects={promptProjects}
+                visible={sidebarView === "prompts" && !leftCollapsed}
+                onOpenSession={openRunSession}
+                onDirtyChange={handlePromptDirty}
+                onRegisterSave={registerPromptSave}
               />
             </PaneBoundary>
           </div>
@@ -3622,6 +4050,8 @@ function Workbench() {
                       anchor={chatAnchor?.sessionId === tab.sessionId ? chatAnchor : null}
                       onSessionId={sessionIdHandlerFor(tab.id)}
                       onOpenFile={openFileHere}
+                      onOpenFileAt={openFileAt}
+                      onRevealDir={revealDirHere}
                       onSystemMessage={setSystemMessage}
                       onPhase={tab.id === activeTab ? setPhase : noop}
                       onStatus={statusHandlerFor(tab.id)}
@@ -3636,6 +4066,7 @@ function Workbench() {
                       initialDraft={tab.draft}
                       pasteRequest={pasteRequestFor(tab.id)}
                       directRequests={directRequests[tab.id]}
+                      onHasDraft={handleHasDraft}
                     />
                   )}
                   </PaneBoundary>
@@ -3670,18 +4101,22 @@ function Workbench() {
                   }}
                 >
                   <PaneBoundary label={tab.path}>
-                    <FileView
-                      path={tab.path}
-                      visible={tab.id === activeTab || side !== null}
-                      front={tab.id === activeTab}
-                      follow={side !== null}
-                      reveal={reveal?.path === tab.path ? reveal : undefined}
-                      onDirtyChange={handleFileDirty}
-                      onRegisterSave={registerFileSave}
-                      onRegisterFormat={registerFileFormat}
-                      onShowDiff={showDiffHere}
-                      onOpenFile={openFileHere}
-                    />
+                    <Suspense fallback={<div className="editor-loading" />}>
+                      <FileView
+                        path={tab.path}
+                        root={tab.cwd}
+                        refreshToken={gitRefresh}
+                        visible={tab.id === activeTab || side !== null}
+                        front={tab.id === activeTab}
+                        reveal={reveal?.path === tab.path ? reveal : undefined}
+                        onRevealed={handleRevealed}
+                        onDirtyChange={handleFileDirty}
+                        onRegisterSave={registerFileSave}
+                        onRegisterFormat={registerFileFormat}
+                        onShowDiff={showDiffHere}
+                        onOpenFile={openFileHere}
+                      />
+                    </Suspense>
                   </PaneBoundary>
                 </div>
                 );
@@ -3793,6 +4228,7 @@ function Workbench() {
               groups={sessionGroups}
               cwd={activeRepo}
               stats={chatStats}
+              refreshToken={gitRefresh}
               onManageAccounts={manageAccounts}
             />
           </PaneBoundary>
@@ -3831,6 +4267,10 @@ function Workbench() {
           updateCheck={updateCheck}
           onUpdateCheck={setUpdateCheck}
           onRestoreTabs={setRestoreTabs}
+          wordWrap={wrapping}
+          onWordWrap={setWordWrap}
+          blame={blaming}
+          onBlame={setBlameShown}
           workspaceRoot={workspaceRoot}
           onWorkspaceRoot={setWorkspaceRoot}
           repoPath={activeRepo || null}
@@ -3840,26 +4280,14 @@ function Workbench() {
       )}
 
       {closePrompt && (
-        <div
-          className="quickopen-scrim"
-          onMouseDown={(event) => event.button === 0 && setClosePrompt(null)}
-        >
-          <div className="settings" onMouseDown={(event) => event.stopPropagation()}>
-            <div className="pane-header">
-              <span>Unsaved changes</span>
-            </div>
-            <p className="setting-hint" style={{ wordBreak: "break-all" }}>
-              {closePrompt.path}
-            </p>
-            <div className="setting-row">
+        <Sheet
+          title="Save your changes?"
+          className="sheet-narrow"
+          onClose={() => setClosePrompt(null)}
+          actions={
+            <>
               <button
-                className="toggle-button"
-                onClick={() => void saveAndCloseTab(closePrompt.id, closePrompt.path)}
-              >
-                Save and close
-              </button>
-              <button
-                className="toggle-button"
+                className="button"
                 onClick={() => {
                   forceCloseTab(closePrompt.id);
                   setClosePrompt(null);
@@ -3867,28 +4295,44 @@ function Workbench() {
               >
                 Discard
               </button>
-              <button className="toggle-button" onClick={() => setClosePrompt(null)}>
+              <span className="spacer" />
+              <button className="button" onClick={() => setClosePrompt(null)}>
                 Keep editing
               </button>
-            </div>
-          </div>
-        </div>
+              <button
+                className="button button-primary"
+                autoFocus
+                onClick={() => void saveAndCloseTab(closePrompt.id, closePrompt.path)}
+              >
+                Save and close
+              </button>
+            </>
+          }
+        >
+          <UnsavedFiles paths={[closePrompt.path]} root={activeRepo} />
+        </Sheet>
       )}
 
       {aboutOpen && <AboutDialog onClose={() => setAboutOpen(false)} />}
 
       {shortcutsOpen && <ShortcutsDialog onClose={() => setShortcutsOpen(false)} />}
 
-      {quickOpen && (
-        <QuickOpen
-          groups={sessionGroups}
-          repos={repos}
-          onPick={(path) => {
+      {palette !== null && (
+        <Palette
+          // Another prefix is another question, not a longer version of this one.
+          key={palette}
+          initial={palette}
+          repos={repoEntries}
+          commands={paletteCommands}
+          root={activeRepo || null}
+          openFiles={openFilePaths}
+          hasActiveFile={activeFile !== null}
+          onPickRepo={(path) => {
             void selectRepo(path);
-            setQuickOpen(false);
+            setPalette(null);
           }}
           onPickNewWindow={(path) => {
-            setQuickOpen(false);
+            setPalette(null);
             // A repo root, as `selectRepo` would make it: the new window's
             // restored tabs are matched against the root, not a subdirectory.
             const known = knownRepoRoot(path);
@@ -3896,8 +4340,37 @@ function Workbench() {
               (root) => openWindow(root),
             );
           }}
-          onClose={() => setQuickOpen(false)}
+          onOpenFile={openFileAt}
+          onGoToLine={(line, column) => activeFile && openFileAt(activeFile.path, line, column)}
+          onClose={() => setPalette(null)}
         />
+      )}
+
+      {/* After every other dialog, so none of them can cover it: the window
+          stays open until this is answered. */}
+      {exitPrompt && (
+        <Sheet
+          title="Save your changes before leaving?"
+          className="sheet-narrow"
+          scrimRef={exitPromptRef}
+          onClose={() => setExitPrompt(null)}
+          actions={
+            <>
+              <button className="button" onClick={() => void forceCloseWindow()}>
+                Discard and exit
+              </button>
+              <span className="spacer" />
+              <button className="button" onClick={() => setExitPrompt(null)}>
+                Keep editing
+              </button>
+              <button className="button button-primary" onClick={() => void saveAllAndExit(exitPrompt)}>
+                {exitPrompt.length === 1 ? "Save and exit" : "Save all and exit"}
+              </button>
+            </>
+          }
+        >
+          <UnsavedFiles paths={exitPrompt} root={activeRepo} />
+        </Sheet>
       )}
 
       {/* Only a chat pane has a backend chat to log: a session in a pty talks

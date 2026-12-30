@@ -597,7 +597,7 @@ body {
 }
 
 .row[data-selected="true"] {
-  background: var(--bg-active);
+  background: var(--row-selected);
   color: var(--fg-bright);
 }
 
@@ -855,6 +855,14 @@ body {
 /* Where a drag would land. Drawn on the directory row and on the pane body for
    the repo root, because those are the only two drops that go anywhere: a drop
    on a file resolves to its parent, which already shows this. */
+/* A folder a chat link asked for. Held for a moment, then dropped, with no
+   fade: an animated background is a full-window repaint per frame under the
+   shared-memory renderer (see `.glyph-bead`). */
+.tree-row[data-revealed="true"] {
+  background: color-mix(in srgb, var(--accent) 22%, var(--bg));
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
+
 .tree-row[data-drop="true"] {
   background: color-mix(in srgb, var(--accent) 22%, var(--bg));
   box-shadow: inset 0 0 0 1px var(--accent);
@@ -869,433 +877,6 @@ body {
   color: var(--fg-dim);
   font-size: 12px;
   line-height: 1.5;
-}
-
-/* ---------- prompts ---------- */
-
-/* Two lists, "this session" and "new session", each under a caption that says
-   where its prompts go. The caption is the pane's sub-header style, not a row. */
-.prompt-group {
-  padding: 6px 0 4px;
-}
-
-.prompt-group + .prompt-group {
-  border-top: 1px solid var(--border);
-  margin-top: 4px;
-}
-
-.prompt-group-head {
-  display: flex;
-  align-items: baseline;
-  gap: 6px;
-  padding: 2px 10px 4px;
-  font-size: 11px;
-  white-space: nowrap;
-}
-
-.prompt-group-title {
-  flex: 0 0 auto;
-  color: var(--fg-dim);
-  font-weight: 600;
-  letter-spacing: 0.6px;
-  text-transform: uppercase;
-}
-
-.prompt-group-detail {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  color: var(--fg-dim);
-  font-style: italic;
-}
-
-.prompt-list {
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-  padding: 0 8px;
-}
-
-/* A button, bordered, because a click acts: it pastes or sends. */
-.prompt-button {
-  position: relative;
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  min-height: 26px;
-  padding: 0 8px;
-  border: 1px solid var(--border);
-  border-radius: 4px;
-  background: var(--bg-elevated);
-  color: var(--fg);
-  font-size: 12px;
-  cursor: pointer;
-  -webkit-user-select: none;
-  user-select: none;
-}
-
-.prompt-button:hover {
-  border-color: var(--accent);
-  background: var(--bg-hover);
-}
-
-.prompt-button:active {
-  background: var(--bg-active);
-}
-
-.prompt-button:focus-visible {
-  outline: 1px solid var(--accent);
-  outline-offset: 1px;
-}
-
-.prompt-glyph {
-  font-size: 13px;
-  color: var(--fg-dim);
-}
-
-/* The one difference worth seeing before the click: this one goes at once. */
-.prompt-button[data-submit="true"] .prompt-glyph {
-  color: var(--accent);
-}
-
-.prompt-label {
-  flex: 1 1 auto;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-/* Which repo a new-session prompt opens in. */
-.prompt-meta {
-  flex: 0 1 auto;
-  min-width: 0;
-  max-width: 45%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  color: var(--fg-dim);
-  font-size: 11px;
-}
-
-/* Over the button's tail on hover, so showing them never reflows the label. */
-.prompt-actions {
-  position: absolute;
-  top: 1px;
-  right: 2px;
-  bottom: 1px;
-  display: none;
-  align-items: center;
-  padding-left: 6px;
-  background: var(--bg-hover);
-}
-
-.prompt-button:hover .prompt-actions,
-.prompt-button:focus-within .prompt-actions {
-  display: flex;
-}
-
-.prompt-button:hover .prompt-meta,
-.prompt-button:focus-within .prompt-meta {
-  visibility: hidden;
-}
-
-.prompt-actions .icon-button {
-  padding: 2px 3px;
-}
-
-.prompt-button[data-confirming="true"] {
-  cursor: default;
-  border-color: var(--red);
-}
-
-.prompt-danger {
-  color: var(--red);
-}
-
-.prompt-editor {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  padding: 6px;
-  margin: 2px 6px;
-  border: 1px solid var(--border);
-  border-radius: 4px;
-}
-
-.prompt-list .prompt-editor {
-  margin: 0;
-}
-
-.prompt-editor-label {
-  padding: 4px 6px;
-  border: 1px solid var(--border);
-  border-radius: 3px;
-  background: var(--bg);
-  color: var(--fg);
-  font-family: inherit;
-  font-size: 12px;
-}
-
-.prompt-editor-label:focus {
-  outline: none;
-  border-color: var(--accent);
-}
-
-.prompt-editor-text {
-  min-height: 72px;
-}
-
-.prompt-editor-cron {
-  font-family: var(--font-mono);
-}
-
-.prompt-editor-hint {
-  color: var(--fg-dim);
-  font-size: 11px;
-}
-
-.prompt-editor-hint[data-error="true"] {
-  color: var(--red);
-}
-
-/* The prompt editor: a card with the label as its title, the text as its
-   body, and one labelled row per choice under it. */
-.prompt-form {
-  display: flex;
-  flex-direction: column;
-  margin: 4px 8px 8px;
-  border: 1px solid var(--accent);
-  border-radius: 6px;
-  background: var(--bg-elevated);
-  overflow: hidden;
-}
-
-.prompt-list .prompt-form {
-  margin: 2px 0 6px;
-}
-
-.prompt-form-title {
-  padding: 8px 10px 6px;
-  border: none;
-  background: transparent;
-  color: var(--fg);
-  font-family: inherit;
-  font-size: 13px;
-  font-weight: 600;
-}
-
-.prompt-form-title:focus,
-.prompt-form-text:focus {
-  outline: none;
-}
-
-.prompt-form-text {
-  min-height: 92px;
-  padding: 8px 10px;
-  border: none;
-  border-top: 1px solid var(--border);
-  border-bottom: 1px solid var(--border);
-  background: var(--bg);
-  color: var(--fg);
-  font-family: var(--font-mono);
-  font-size: 12px;
-  line-height: 1.5;
-  resize: vertical;
-}
-
-.prompt-form-fields {
-  display: grid;
-  grid-template-columns: 44px minmax(0, 1fr);
-  align-items: start;
-  gap: 10px 10px;
-  padding: 10px;
-}
-
-.prompt-form-label {
-  padding-top: 5px;
-  color: var(--fg-dim);
-  font-size: 10px;
-  font-weight: 600;
-  letter-spacing: 0.6px;
-  text-transform: uppercase;
-}
-
-.prompt-form-value {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  min-width: 0;
-}
-
-.prompt-form-segmented button {
-  flex: 1 1 0;
-  min-width: 0;
-  padding: 4px 6px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-size: 11px;
-}
-
-.prompt-form-segmented button:not([data-active="true"]):hover {
-  background: var(--bg-hover);
-  color: var(--fg);
-}
-
-.prompt-form-segmented button[data-active="true"][data-danger="true"] {
-  background: var(--red);
-  color: var(--bg);
-}
-
-.prompt-form-input {
-  padding: 4px 6px;
-  border: 1px solid var(--border);
-  border-radius: 4px;
-  background: var(--bg);
-  color: var(--fg);
-  font-family: inherit;
-  font-size: 12px;
-}
-
-.prompt-form-input:focus {
-  outline: none;
-  border-color: var(--accent);
-}
-
-.prompt-form-input[data-error="true"] {
-  border-color: var(--red);
-}
-
-.prompt-form-mono {
-  font-family: var(--font-mono);
-}
-
-/* A one-off's day and time side by side: the calendar takes the room, the
-   typed time only needs five characters. */
-.prompt-form-once {
-  display: flex;
-  gap: 4px;
-  min-width: 0;
-}
-
-.prompt-form-once input[type="date"] {
-  flex: 1;
-  min-width: 0;
-}
-
-.prompt-form-clock {
-  flex: 0 0 7ch;
-  min-width: 0;
-  text-align: center;
-}
-
-.prompt-form-chips {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 4px;
-}
-
-.prompt-form-chip {
-  padding: 1px 7px;
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  background: transparent;
-  color: var(--fg-dim);
-  font-family: inherit;
-  font-size: 11px;
-  cursor: pointer;
-}
-
-.prompt-form-chip:hover {
-  border-color: var(--accent);
-  color: var(--fg);
-}
-
-.prompt-form-chip[data-active="true"] {
-  border-color: var(--accent);
-  color: var(--accent);
-}
-
-.prompt-form-hint {
-  color: var(--fg-dim);
-  font-size: 11px;
-}
-
-.prompt-form-hint[data-error="true"] {
-  color: var(--red);
-}
-
-.prompt-form-note {
-  padding-top: 4px;
-  color: var(--fg);
-  font-size: 12px;
-}
-
-.prompt-form-check {
-  display: flex;
-  align-items: flex-start;
-  gap: 6px;
-  color: var(--fg-dim);
-  font-size: 11px;
-  cursor: pointer;
-}
-
-.prompt-form-footer {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  padding: 8px 10px;
-  border-top: 1px solid var(--border);
-}
-
-.prompt-form-footer .prompt-form-hint {
-  flex: 1 1 auto;
-}
-
-.prompt-form-save:not(:disabled) {
-  border-color: var(--accent);
-  background: var(--accent);
-  color: var(--accent-fg);
-}
-
-.prompt-notice {
-  margin: 4px 8px;
-  padding: 4px 6px;
-  border: 1px solid var(--border);
-  border-radius: 3px;
-  color: var(--fg-dim);
-  font-size: 11px;
-  cursor: pointer;
-}
-
-.prompt-import-list {
-  margin: 0;
-  padding-left: 16px;
-  max-height: 160px;
-  overflow-y: auto;
-  font-size: 12px;
-}
-
-/* Two lines of the prompt itself, so an import shows what it will send. */
-.prompt-import-text {
-  display: -webkit-box;
-  -webkit-line-clamp: 2;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
-  margin: 1px 0 4px;
-  color: var(--fg-dim);
-  white-space: pre-wrap;
-  word-break: break-word;
-}
-
-.prompt-editor-submit {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  color: var(--fg-dim);
-  font-size: 12px;
-  cursor: pointer;
 }
 
 /* ---------- git ---------- */
@@ -1356,17 +937,15 @@ body {
 
 /* Status reads off the name, the way an IDE's change list does. Tones are the
    theme's accents, so this follows a palette switch like everything else. */
-.scm-row[data-tone="added"] .label {
-  color: var(--green);
+.scm-row[data-tone="added"] .label,
+.scm-row[data-tone="renamed"] .label {
+  color: var(--git-added);
 }
 .scm-row[data-tone="modified"] .label {
-  color: var(--blue);
-}
-.scm-row[data-tone="renamed"] .label {
-  color: var(--purple);
+  color: var(--git-modified);
 }
 .scm-row[data-tone="conflict"] .label {
-  color: var(--red);
+  color: var(--git-removed);
 }
 .scm-row[data-tone="ignored"] .label {
   color: var(--fg-dim);
@@ -1375,7 +954,7 @@ body {
 /* A deleted path is struck through as well as coloured: it is the one status
    that means the row's subject is gone, and colour alone does not say that. */
 .scm-row[data-tone="deleted"] .label {
-  color: var(--red);
+  color: var(--git-removed);
   text-decoration: line-through;
   text-decoration-thickness: 1px;
 }
@@ -1441,16 +1020,11 @@ body {
 .commit-actions .commit-button {
   flex: 1 1 0;
   min-width: 0;
-  white-space: nowrap;
 }
 
 .commit-button {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 5px;
-  padding: 3px 8px;
-  font-size: 12px;
+  height: var(--control-md);
+  font-size: var(--text-sm);
 }
 
 /* Git's own output — a push summary, a rejection, "nothing to commit". Wraps
@@ -1633,18 +1207,8 @@ button.branch-chip:disabled {
 .history-input {
   flex: 1;
   min-width: 0;
-  background: var(--bg);
-  border: 1px solid var(--border);
-  border-radius: 3px;
-  padding: 2px 20px 2px 6px;
-  color: var(--fg);
-  font-family: inherit;
-  font-size: 12px;
-  outline: none;
-}
-
-.history-input:focus {
-  border-color: var(--accent);
+  /* Room for the clear button that sits inside it. */
+  padding-right: 20px;
 }
 
 .history-clear {
@@ -1656,13 +1220,6 @@ button.branch-chip:disabled {
 .history-branch {
   flex: 0 1 auto;
   max-width: 200px;
-  background: var(--bg);
-  border: 1px solid var(--border);
-  border-radius: 3px;
-  color: var(--fg);
-  font-family: inherit;
-  font-size: 12px;
-  padding: 2px 4px;
 }
 
 /* What a range view is showing, said once above the list. Tinted rather than
@@ -1764,7 +1321,7 @@ button.branch-chip:disabled {
 }
 
 .history-row[data-selected="true"] {
-  background: var(--bg-active);
+  background: var(--row-selected);
 }
 
 .history-graph {
@@ -2071,18 +1628,6 @@ button.branch-chip:disabled {
 .search-input {
   flex: 1;
   min-width: 0;
-  background: var(--bg);
-  border: 1px solid var(--border);
-  border-radius: 3px;
-  padding: 2px 6px;
-  color: var(--fg);
-  font-family: inherit;
-  font-size: 12px;
-  outline: none;
-}
-
-.search-input:focus {
-  border-color: var(--accent);
 }
 
 /* The three matcher toggles ride inside the query row, as in the editors this
@@ -2312,7 +1857,7 @@ mark.search-new {
 }
 
 .session-row[data-selected="true"] {
-  background: var(--bg-active);
+  background: var(--row-selected);
   box-shadow: inset 2px 0 0 var(--accent);
 }
 
@@ -2815,7 +2360,7 @@ mark.search-new {
 }
 
 .subagent-glyph .glyph-ring {
-  animation: glyph-ring 1.6s steps(6, jump-none) infinite;
+  animation: glyph-ring 1.6s steps(8, jump-none) infinite;
 }
 
 /* Status glyphs. Colour matches the `.status-dot` mapping used elsewhere, so the
@@ -2904,7 +2449,14 @@ mark.search-new {
    overflow, such as the awaiting ping's `box-shadow` (76% smooth, 13% in
    steps). Keep it that way: no `transform`, `translate`, overflow-changing
    property or smooth timing on anything in the rail that runs for longer
-   than a moment. */
+   than a moment.
+
+   Sleeping until the next step also needs the glyphs to share their steps, or
+   a rail full of them has one due on every frame. `glyphClock.ts` starts every
+   `glyph-*` and `pulse` animation from one zero, and each of them changes only
+   on a tenth of a second counted from there: one repaint serves them all, and
+   there are ten a second however many states are on show. So name a new one
+   that way, and make every step a multiple of 100ms. */
 .glyph-bead {
   position: absolute;
   background-repeat: no-repeat;
@@ -2943,30 +2495,31 @@ mark.search-new {
   background-position:
     2px 2px,
     0 0;
-  animation: glyph-shuttle 1.05s step-end infinite alternate;
+  animation: glyph-shuttle 1s step-end infinite alternate;
 }
 
 /* Seven pixels of travel: the 13px glyph (`--rail-glyph`) less the 6px bead.
-   One keyframe per whole pixel, timed where cubic-bezier(0.45, 0.05, 0.55,
-   0.95) crosses each half pixel, so the bead still eases into both walls; a
-   smooth curve would only add sub-pixel frames, and every one is a repaint. */
+   One keyframe per whole pixel, a tenth of a second apart and resting at both
+   walls for two, which is cubic-bezier(0.45, 0.05, 0.55, 0.95) to the nearest
+   beat; a smooth curve would only add sub-pixel frames, and every one is a
+   repaint. */
 @keyframes glyph-shuttle {
   0% {
     background-position:
       2px 2px,
       0 0;
   }
-  17.8% {
+  20% {
     background-position:
       3px 2px,
       1px 0;
   }
-  31.9% {
+  30% {
     background-position:
       4px 2px,
       2px 0;
   }
-  41.6% {
+  40% {
     background-position:
       5px 2px,
       3px 0;
@@ -2976,17 +2529,17 @@ mark.search-new {
       6px 2px,
       4px 0;
   }
-  58.4% {
+  60% {
     background-position:
       7px 2px,
       5px 0;
   }
-  68.1% {
+  70% {
     background-position:
       8px 2px,
       6px 0;
   }
-  82.2%,
+  80%,
   100% {
     background-position:
       9px 2px,
@@ -3019,17 +2572,19 @@ mark.search-new {
   background-position:
     center bottom 2px,
     center bottom 0;
-  animation: glyph-bounce 0.8s step-end infinite;
+  animation: glyph-bounce 0.8s step-end 10;
 }
 
-/* Four pixels up and back (`calc(9px - 1em)` at the 13px glyph), one keyframe
-   per whole pixel, timed where the old curves crossed each half pixel: ease-out
-   off the floor, cubic-bezier(0.33, 0, 0.67, 0.4) up, cubic-bezier(0.33, 0.6,
-   0.67, 1) down, ease-in into the squash. The squash is the old
-   scale(1.15, 0.8) from the bottom edge, applied to bead and halo alike. */
+/* Four pixels up and back (`calc(9px - 1em)` at the 13px glyph), one pose a
+   beat: off the floor fast, two beats at the top, down again. The squash is a
+   scale(1.15, 0.8) from the bottom edge, applied to bead and halo alike.
+
+   Ten bounces, and then it sits on its rail. The colour and the bold title keep
+   saying there is something to read; the movement is for the moment it lands.
+   Twenty finished sessions bouncing until somebody looked was neither quiet nor
+   free. */
 @keyframes glyph-bounce {
   0%,
-  96.6%,
   100% {
     background-size:
       8px 5.6px,
@@ -3038,17 +2593,8 @@ mark.search-new {
       center bottom 2px,
       center bottom 0.4px;
   }
-  3.4%,
-  76.7% {
-    background-size:
-      7px 7px,
-      11px 11px;
-    background-position:
-      center bottom 2px,
-      center bottom 0;
-  }
-  23.3%,
-  66.4% {
+  12.5%,
+  75% {
     background-size:
       7px 7px,
       11px 11px;
@@ -3056,17 +2602,8 @@ mark.search-new {
       center bottom 3px,
       center bottom 1px;
   }
-  33.6%,
-  59% {
-    background-size:
-      7px 7px,
-      11px 11px;
-    background-position:
-      center bottom 4px,
-      center bottom 2px;
-  }
-  41%,
-  52.8% {
+  25%,
+  62.5% {
     background-size:
       7px 7px,
       11px 11px;
@@ -3074,7 +2611,7 @@ mark.search-new {
       center bottom 5px,
       center bottom 3px;
   }
-  47.2% {
+  37.5% {
     background-size:
       7px 7px,
       11px 11px;
@@ -3082,11 +2619,19 @@ mark.search-new {
       center bottom 6px,
       center bottom 4px;
   }
+  87.5% {
+    background-size:
+      7px 7px,
+      11px 11px;
+    background-position:
+      center bottom 2px,
+      center bottom 0;
+  }
 }
 
 /* Faster and deeper than active: this one is blocked on a human. */
 .status-glyph[data-status="awaiting"] .glyph-ring {
-  animation: glyph-ring 1s steps(6, jump-none) infinite;
+  animation: glyph-ring 1s steps(5, jump-none) infinite;
 }
 
 /* ...plus an expanding radar halo: awaiting is the one state that pages you. */
@@ -3099,7 +2644,7 @@ mark.search-new {
   0% {
     box-shadow: 0 0 0 0 color-mix(in srgb, var(--blue) 55%, transparent);
   }
-  70%,
+  75%,
   100% {
     box-shadow: 0 0 0 5px transparent;
   }
@@ -3181,7 +2726,7 @@ mark.search-new {
 /* active: work in flight. */
 .status-dot[data-status="active"] {
   background: var(--green);
-  animation: pulse 1.4s steps(5, jump-none) infinite;
+  animation: pulse 1.6s steps(8, jump-none) infinite;
 }
 
 /* awaiting: blocked on you. Ringed so it reads as louder than active — this is
@@ -3255,6 +2800,33 @@ mark.search-new {
   flex: 1;
   min-height: 0;
   background: var(--bg);
+  /* For the drop overlay; the composer menu has its own positioned box. */
+  position: relative;
+}
+
+/* Files dragged over a chat. Drawn on enter and removed on leave, never
+   animated: under the shared-memory renderer any moving paint here would
+   repaint the whole window per frame while the drag is held. pointer-events
+   off, so the hit test that routes the drop still finds the pane below. */
+.chat-drop-overlay {
+  position: absolute;
+  inset: 6px;
+  z-index: 5;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: 2px dashed var(--accent);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+  pointer-events: none;
+}
+
+.chat-drop-overlay span {
+  padding: 6px 12px;
+  border-radius: 6px;
+  background: var(--bg-elevated);
+  color: var(--fg-bright);
+  font-size: 13px;
 }
 
 .chat-log {
@@ -3373,85 +2945,6 @@ mark.search-new {
   color: var(--red);
 }
 
-.chat-composer {
-  flex: 0 0 auto;
-  border-top: 1px solid var(--border);
-  padding: 8px 10px;
-  background: var(--bg-elevated);
-}
-
-.chat-composer textarea {
-  width: 100%;
-  resize: none;
-  min-height: 54px;
-  /* The height itself is inline, from composerHeight.ts; this caps it against
-     the window, so a size dragged on a big monitor cannot bury the log. */
-  max-height: 60vh;
-  background: var(--bg);
-  color: var(--fg);
-  border: 1px solid var(--border);
-  border-radius: 4px;
-  padding: 7px 9px;
-  font-family: var(--font-ui);
-  font-size: 13px;
-  line-height: 1.5;
-  outline: none;
-}
-
-.chat-composer textarea:focus {
-  border-color: var(--accent);
-}
-
-.composer-bar {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  margin-top: 6px;
-  font-size: 11px;
-  color: var(--fg-dim);
-  /*
-   * Wraps rather than overflows. Three switches, a restart and a Send do not fit
-   * a narrow pane on one line, and the failure without this is the worst
-   * available: the row keeps its width, the pane clips it, and the button pushed
-   * past the edge is Send.
-   */
-  flex-wrap: wrap;
-  row-gap: 6px;
-}
-
-/* On a wrapped row the spacer has already done its job; the switches lead. */
-.composer-bar .mode-switch {
-  flex: 0 0 auto;
-}
-
-.composer-bar .spacer {
-  flex: 1;
-}
-
-/*
- * Each switch is its own inset group, so the model, permission and feedback
- * clusters read as three separate controls rather than one twelve-button strip.
- */
-.mode-switch {
-  display: inline-flex;
-  gap: 2px;
-  background: var(--bg-elevated);
-  border: 1px solid var(--border);
-  border-radius: 5px;
-  padding: 1px;
-}
-
-/* The group already supplies the frame; per-button borders would double it. */
-.mode-switch .toggle-button[data-active="true"] {
-  border-color: transparent;
-  background: var(--bg-active);
-}
-
-/* Selected mode differs from the running process's mode until restart. */
-.mode-switch[data-pending="true"] {
-  border-color: var(--amber);
-}
-
 .primary-button {
   background: var(--accent);
   color: var(--accent-fg);
@@ -3497,15 +2990,6 @@ mark.search-new {
   font-size: 11px;
 }
 
-select {
-  background: var(--bg);
-  color: var(--fg);
-  border: 1px solid var(--border);
-  border-radius: 3px;
-  font-family: inherit;
-  font-size: 11px;
-  padding: 2px 4px;
-}
 
 /* ---------- terminal ---------- */
 
@@ -3845,41 +3329,7 @@ select {
   padding-top: 2px;
 }
 
-/* ---------- file editor ---------- */
-
-.editor {
-  display: flex;
-  flex: 1;
-  flex-direction: column;
-  min-width: 0;
-  min-height: 0;
-}
-
-.editor-bar {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  flex: 0 0 auto;
-  height: 26px;
-  padding: 0 10px;
-  background: var(--bg-elevated);
-  border-bottom: 1px solid var(--border);
-  font-size: 11px;
-}
-
-.editor-path {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  color: var(--fg-dim);
-}
-
-.editor-dirty,
-.tab-dirty {
-  margin-right: 4px;
-  color: var(--amber);
-  font-size: 9px;
-}
+/* ---------- file tabs and previews ---------- */
 
 /* A session running as `claude` in a pty rather than in the chat pane.
    Where a pane's status dot would be, and in the dim foreground: it says which
@@ -3892,25 +3342,6 @@ select {
   font-size: 10px;
   line-height: 1;
   text-align: center;
-}
-
-.editor-bar .actions {
-  display: flex;
-  gap: 6px;
-  margin-left: auto;
-}
-
-/* The one state the editor cannot resolve on its own: something else wrote the
-   file. Loud, because the next click either drops their work or yours. */
-.editor-conflict {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  flex: 0 0 auto;
-  padding: 6px 10px;
-  background: var(--bg-active);
-  border-bottom: 1px solid var(--border);
-  font-size: 11px;
 }
 
 /* A markdown or SVG file shown rendered. Reading width, not editor width:
@@ -3941,221 +3372,6 @@ select {
 .markdown-missing-image {
   color: var(--fg-dim);
   font-style: italic;
-}
-
-.editor-body {
-  display: flex;
-  flex: 1;
-  min-height: 0;
-}
-
-/* The editor's columns (blame, line numbers, the coloured copy with the find
-   marks over it, the textarea) are separate scrollers showing the same lines,
-   and a row is level across them only while all of them have these metrics.
-   Declared once, here: three copies of them were three chances to retune one
-   and leave the others behind. */
-.editor-blame,
-.editor-gutter,
-.editor-highlight,
-.editor-input {
-  font-family: var(--font-mono);
-  font-size: 12px;
-  line-height: 1.5;
-}
-
-/* Its own scroller, driven from the textarea's scrollTop: a gutter with a
-   scrollbar of its own drifts out of step with the text it numbers. */
-.editor-gutter {
-  flex: 0 0 auto;
-  padding: 10px 8px 10px 10px;
-  overflow: hidden;
-  text-align: right;
-  white-space: pre;
-  -webkit-user-select: none;
-  user-select: none;
-  background: var(--bg-elevated);
-  color: var(--fg-dim);
-}
-
-/* Who last touched each line. Left of the line numbers, and a third scroller
-   driven from the textarea's scrollTop for the same reason the gutter is one.
-   Font metrics and line-height must match the gutter and the code exactly: one
-   row per line, so a half-pixel of drift compounds down a long file. */
-.editor-blame {
-  flex: 0 0 auto;
-  width: 20ch;
-  padding: 10px 8px 10px 10px;
-  overflow: hidden;
-  white-space: nowrap;
-  -webkit-user-select: none;
-  user-select: none;
-  background: var(--bg-elevated);
-  color: var(--fg-dim);
-  border-right: 1px solid var(--border);
-}
-
-/* An unsaved edit moves lines under names that describe the file on disk. The
-   column stays — the names are still right about the blocks around them — but it
-   says it is no longer aligned. */
-.editor-blame[data-stale="true"] {
-  opacity: 0.55;
-}
-
-/* One line box per file line. `overflow: hidden` truncates a long name rather
-   than wrapping it, which would put this column out of step with the code. */
-.blame-line {
-  display: flex;
-  overflow: hidden;
-  cursor: pointer;
-}
-
-/* What makes a row a line box, and so exactly as tall as the line of code it
-   sits beside. A height worked out from the font is not that: under a webview
-   zoom WebKit snaps every line box to whole device pixels and leaves a plain
-   box alone, so at 1.1 a `1.5em` row was 0.73px taller than its line and the
-   names were forty rows out by line 1000. Most rows are empty, hence the
-   zero-width character: a row needs something in it to have a line at all. */
-.blame-line::before {
-  content: "\200b";
-}
-
-.blame-line:hover {
-  color: var(--fg);
-  background: var(--bg-active);
-}
-
-.blame-author {
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-/* Pinned right, so the ages line up down the column and the names truncate. */
-.blame-age {
-  margin-left: auto;
-  /* Keeps a long name off the age. Not a `gap` on the row: the row's first
-     item is now the empty one above, and a gap would open after that too. */
-  padding-left: 6px;
-  flex: 0 0 auto;
-  font-variant-numeric: tabular-nums;
-}
-
-/* A line that exists only in the worktree: the accent it gets everywhere else
-   uncommitted work is marked. */
-.blame-line[data-uncommitted="true"] {
-  color: var(--amber);
-  cursor: default;
-}
-
-/* git's refusal, in the bar. Truncated, with the whole of it in the hover. */
-.editor-blame-note {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  max-width: 40ch;
-  color: var(--fg-dim);
-}
-
-/* Holds the two stacked layers: the highlighted copy and the textarea over it. */
-.editor-code {
-  position: relative;
-  flex: 1;
-  min-width: 0;
-  overflow: hidden;
-  background: var(--bg);
-}
-
-/* Font metrics and line-height must match the gutter exactly, or the numbers
-   walk away from their lines further down a long file — and must match between
-   these two, or the text does not sit under the caret that is editing it. */
-.editor-highlight,
-.editor-input {
-  position: absolute;
-  inset: 0;
-  margin: 0;
-  padding: 10px 14px;
-  tab-size: 2;
-  white-space: pre;
-}
-
-/* Scrolled from the textarea's handler, so no scrollbar of its own. */
-.editor-highlight {
-  overflow: hidden;
-  pointer-events: none;
-  color: var(--fg);
-}
-
-/* A scroller cannot be driven past its own end, and the textarea's end is
-   further on than these columns' whenever a long line gives it a horizontal
-   scrollbar: the bar (`::-webkit-scrollbar`, 10px) comes off the height the
-   textarea scrolls within and off none of theirs. They stopped that much short
-   at the bottom of such a file, leaving the last screen of text 10px under the
-   caret and the selection that belong to it. So each carries the bar's height
-   under its last line, on top of the 10px of padding the textarea has there. */
-.editor-blame,
-.editor-gutter,
-.editor-highlight {
-  padding-bottom: 20px;
-}
-
-.editor-input {
-  border: none;
-  outline: none;
-  resize: none;
-  overflow: auto;
-  background: transparent;
-  /* The characters come from the layer below; only the caret is drawn here.
-     `-webkit-text-fill-color` takes over from `color` for the glyphs in both
-     engines the webview runs on, WebKit on Linux and macOS and Chromium on
-     Windows, so it is set as well. */
-  color: transparent;
-  -webkit-text-fill-color: transparent;
-  caret-color: var(--fg);
-}
-
-/* Over the coloured copy, under the textarea: transparent text, so only the
-   marks show, and the colours under them read through. */
-.editor-find {
-  color: transparent;
-}
-
-mark.find-hit {
-  border-radius: 2px;
-  color: transparent;
-  background: color-mix(in srgb, var(--amber) 30%, transparent);
-}
-
-mark.find-hit[data-current="true"] {
-  background: color-mix(in srgb, var(--accent) 55%, transparent);
-  outline: 1px solid var(--accent);
-}
-
-.editor-find-bar {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex: 0 0 auto;
-  padding: 4px 10px;
-  background: var(--bg-elevated);
-  border-bottom: 1px solid var(--border);
-  font-size: 11px;
-}
-
-.editor-find-bar .search-input {
-  flex: 0 1 280px;
-  min-width: 120px;
-}
-
-.editor-find-bar .count {
-  min-width: 70px;
-}
-
-.editor-find-bar .count[data-error="true"] {
-  color: var(--red);
-}
-
-/* Opaque selection would hide the coloured text underneath, so it tints. */
-.editor-input::selection {
-  background: color-mix(in srgb, var(--accent) 45%, transparent);
 }
 
 /* ---------- binary preview ---------- */
@@ -4310,16 +3526,6 @@ mark.find-hit[data-current="true"] {
 
 .tab[data-drop="after"] {
   box-shadow: inset -2px 0 0 var(--accent);
-}
-
-.tab .close {
-  opacity: 0;
-  font-size: 14px;
-  line-height: 1;
-}
-
-.tab:hover .close {
-  opacity: 0.7;
 }
 
 /* Rename pencil: hidden like the close button until the tab is hovered. */
@@ -4507,9 +3713,10 @@ mark.find-hit[data-current="true"] {
 
 /* A fetch in flight. One slow turn, not a spinner: the bar is glanced at, and
    something whirling in the corner of the eye is a notification, which this is
-   not. */
+   not. In steps, because a smooth turn repaints the whole window every frame
+   (see `.glyph-bead`). */
 .status-spinning {
-  animation: status-spin 1.6s linear infinite;
+  animation: status-spin 1.6s steps(12) infinite;
 }
 
 @keyframes status-spin {
@@ -4552,7 +3759,11 @@ mark.find-hit[data-current="true"] {
 }
 
 .pull-prompt-body {
-  padding: 12px 14px;
+  padding: 0 var(--space-5);
+}
+
+.pull-prompt-body .setting-hint {
+  padding: 0;
 }
 
 .pull-prompt-body p {
@@ -4573,33 +3784,30 @@ mark.find-hit[data-current="true"] {
   white-space: pre-wrap;
 }
 
-.pull-prompt-actions {
-  display: flex;
-  justify-content: flex-end;
-  gap: 8px;
-  padding: 0 14px 14px;
-}
-
 /* ---------- scrollbars ---------- */
 
-/* The editor's columns leave room for exactly this height under their last
-   line (`.editor-highlight` and the rule after it); change the two together. */
+/* The lane stays 10px, which is what there is to grab; the thumb drawn in it is
+   narrower, so a bar beside a list reads as an edge and not as a column. */
 ::-webkit-scrollbar {
   width: 10px;
   height: 10px;
 }
 
-::-webkit-scrollbar-track {
+::-webkit-scrollbar-track,
+::-webkit-scrollbar-corner {
   background: transparent;
 }
 
 ::-webkit-scrollbar-thumb {
-  background: var(--scrollbar-thumb);
+  min-height: 28px;
+  border: 2px solid transparent;
   border-radius: 5px;
+  background: var(--scrollbar-thumb);
+  background-clip: padding-box;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: var(--scrollbar-thumb-hover);
+  background-color: var(--scrollbar-thumb-hover);
 }
 
 /* ---------- quick open ---------- */
@@ -4678,72 +3886,6 @@ mark.find-hit[data-current="true"] {
   color: var(--fg);
   font-family: inherit;
   font-size: 14px;
-}
-
-.quickopen-list {
-  max-height: 52vh;
-  overflow-y: auto;
-}
-
-.quickopen-row {
-  display: flex;
-  align-items: baseline;
-  gap: 8px;
-  padding: 5px 12px;
-  cursor: pointer;
-  font-size: 13px;
-}
-
-.quickopen-row[data-cursor="true"] {
-  background: var(--bg-active);
-}
-
-.quickopen-row .qo-label {
-  font-weight: 600;
-  flex: 0 0 auto;
-}
-
-.quickopen-row .qo-path {
-  flex: 1;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  direction: rtl;
-  text-align: left;
-  color: var(--fg-dim);
-  font-size: 11px;
-  font-family: var(--font-mono);
-}
-
-.quickopen-row .qo-meta {
-  flex: 0 0 auto;
-  color: var(--fg-dim);
-  font-size: 11px;
-  font-family: var(--font-mono);
-}
-
-.quickopen-row .qo-new-window {
-  flex: 0 0 auto;
-  align-self: center;
-  padding: 0 4px;
-  background: none;
-  border: none;
-  border-radius: 3px;
-  color: var(--fg-dim);
-  font-size: 12px;
-  line-height: 18px;
-  cursor: pointer;
-  visibility: hidden;
-}
-
-.quickopen-row[data-cursor="true"] .qo-new-window {
-  visibility: visible;
-}
-
-.quickopen-row .qo-new-window:hover {
-  color: var(--fg);
-  background: var(--bg-hover);
 }
 
 .quickopen-hint {
@@ -4859,7 +4001,7 @@ mark.find-hit[data-current="true"] {
 /* The row the chat is actually attached to. Deliberately louder than the
    repo-group highlight: it answers "which session am I talking to". */
 .session-row[data-selected="true"] {
-  background: var(--bg-active);
+  background: var(--row-selected);
   border-left-color: var(--accent);
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 55%, transparent);
 }
@@ -4872,7 +4014,7 @@ mark.find-hit[data-current="true"] {
 .session-row[data-selected="true"] .meta-line {
   /* Deleting this to inherit --fg-dim fixes light but regresses dark to 3.52:1,
      which fails AA at 10px. Mixing against the selected background holds both. */
-  color: color-mix(in srgb, var(--fg) 78%, var(--bg-active));
+  color: color-mix(in srgb, var(--fg) 78%, var(--row-selected));
 }
 
 /* ---------- overflow containment ---------- */
@@ -5055,72 +4197,7 @@ mark.find-hit[data-current="true"] {
   color: var(--red);
 }
 
-/* ---------- settings ---------- */
-
-.settings {
-  width: min(520px, 92vw);
-  background: var(--bg-elevated);
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  box-shadow: 0 12px 40px var(--shadow);
-  padding-bottom: 12px;
-}
-
-.setting-row {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  padding: 10px 14px 2px;
-}
-
-.setting-row label {
-  flex: 0 0 170px;
-  font-size: 12px;
-}
-
-.setting-row select,
-.setting-row input {
-  flex: 1;
-  min-width: 0;
-  background: var(--bg);
-  color: var(--fg);
-  border: 1px solid var(--border);
-  border-radius: 4px;
-  padding: 4px 7px;
-  font-family: inherit;
-  font-size: 12px;
-  outline: none;
-}
-
-.setting-hint {
-  margin: 2px 14px 6px 196px;
-  color: var(--fg-dim);
-  font-size: 11px;
-  line-height: 1.45;
-}
-
-/* General and Plugins. Plugins rows carry names, versions and three buttons,
-   so that section gets the width, and both scroll inside the sheet rather than
-   running off the bottom of the window. */
-.settings {
-  max-height: calc(100vh - 120px);
-  overflow-y: auto;
-}
-
-.settings[data-section="plugins"] {
-  width: min(720px, 92vw);
-}
-
-.settings-sections {
-  margin-left: auto;
-  text-transform: none;
-  letter-spacing: normal;
-  font-weight: normal;
-}
-
-.settings-sections + .actions {
-  margin-left: 6px;
-}
+/* ---------- plugins ---------- */
 
 .plugins-panel .setting-hint {
   margin-left: 14px;
@@ -5204,57 +4281,9 @@ mark.find-hit[data-current="true"] {
   cursor: pointer;
 }
 
-.plugin-button:disabled,
-.segmented button:disabled {
+.plugin-button:disabled {
   opacity: 0.5;
   cursor: default;
-}
-
-.segmented button[data-active="true"]:disabled {
-  opacity: 1;
-}
-
-/* Hints name things — a flag, a command, a menu item, a file — and every one
-   of those names is a bare `<code>` with nothing styling it. Two problems, one
-   rule: it had no chip at all, and WebKit sizes an unstyled monospace run off
-   its own default fixed-font size rather than the paragraph it sits in, so the
-   name came out bigger than the sentence around it. Same soft fill as the
-   release notes use, for the same reason. */
-.setting-hint code {
-  padding: 0 4px;
-  border-radius: 3px;
-  background: color-mix(in srgb, var(--chip-bg) 45%, var(--bg-elevated));
-  color: var(--fg);
-  font-family: var(--font-mono);
-  font-size: 0.92em;
-  word-break: break-word;
-}
-
-.segmented {
-  display: flex;
-  border: 1px solid var(--border);
-  border-radius: 4px;
-  overflow: hidden;
-}
-
-.segmented button {
-  padding: 4px 12px;
-  background: var(--bg);
-  border: none;
-  border-right: 1px solid var(--border);
-  color: var(--fg-dim);
-  cursor: pointer;
-  font-family: inherit;
-  font-size: 12px;
-}
-
-.segmented button:last-child {
-  border-right: none;
-}
-
-.segmented button[data-active="true"] {
-  background: var(--accent);
-  color: var(--accent-fg);
 }
 
 /* ---------- markdown ---------- */
@@ -5368,6 +4397,33 @@ mark.find-hit[data-current="true"] {
   cursor: pointer;
   text-decoration: underline;
   text-underline-offset: 2px;
+}
+
+/* Paths and URLs found in plain text: prose, tool output, typed messages.
+   Dotted and in the text's own colour rather than link blue: they are found by
+   pattern, a transcript is read far more than it is clicked, and a path inside
+   an error should stay the error's red. Hover says what they are. */
+.file-link,
+.url-link {
+  color: inherit;
+  text-decoration: underline dotted;
+  text-decoration-color: color-mix(in srgb, currentColor 55%, transparent);
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+
+.file-link:hover,
+.url-link:hover {
+  color: var(--blue);
+  text-decoration-style: solid;
+  text-decoration-color: currentColor;
+}
+
+.file-link:focus-visible,
+.url-link:focus-visible {
+  outline: 1px solid var(--accent);
+  outline-offset: 1px;
+  border-radius: 2px;
 }
 
 .code-block {
@@ -5836,12 +4892,26 @@ mark.find-hit[data-current="true"] {
   color: var(--fg-dim);
 }
 
+/* A contained box, since its glyph changes four times a second at the end of
+   the log: uncontained, each change was a layout of every row above it (5 ms at
+   1360 rows). Measured in WebKitGTK 2.52 with the renderer this app forces on
+   Linux, as web process CPU while a turn runs: turning every 90 ms and
+   re-rendering the whole line, 8.7% of a core at 400 rows and 19.7% at 1360.
+   Contained, at `SPINNER_MS` and with the seconds on a tick of their own, 4.0%
+   and 7.7%; over 3 points of the last are the status dot's pulse and not this
+   line. Containment leaves the box no baseline, hence `align-self`. */
 .activity-spinner {
   color: var(--orange);
   font-family: var(--font-mono);
-  /* Fixed width so the row does not jitter as frames change. */
-  width: 1ch;
+  /* Fixed width so the row does not jitter as frames change. One em, given
+     back as margin past the 1ch it takes in the row: the braille comes from a
+     fallback font wider than the mono one, and containment clips to the box. */
+  width: 1em;
+  margin-right: calc(1ch - 1em);
+  height: 1.3em;
   display: inline-block;
+  contain: strict;
+  align-self: center;
 }
 
 .activity-verb {
@@ -6334,7 +5404,7 @@ mark.find-hit[data-current="true"] {
 .timeline-dot[data-state="running"] {
   background: var(--amber);
   box-shadow: none;
-  animation: pulse 1.4s steps(5, jump-none) infinite;
+  animation: pulse 1.6s steps(8, jump-none) infinite;
 }
 
 .timeline-dot[data-state="waiting"] {
@@ -6434,6 +5504,7 @@ mark.find-hit[data-current="true"] {
 }
 
 .dashboard-body {
+  container-type: inline-size;
   flex: 1;
   min-height: 0;
   overflow: auto;
@@ -6483,11 +5554,8 @@ mark.find-hit[data-current="true"] {
 }
 
 .stat-tile .tile-note {
-  font-size: 10px;
+  font-size: var(--text-xs);
   color: var(--fg-dim);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
 .dash-section {
@@ -6585,7 +5653,7 @@ mark.find-hit[data-current="true"] {
 }
 
 .dash-row[data-selected="true"] {
-  background: var(--bg-active);
+  background: var(--row-selected);
 }
 
 /* Archived rows read as history, exactly as they do in the rail. */
@@ -6608,8 +5676,8 @@ mark.find-hit[data-current="true"] {
    would otherwise render as a bar and three numbers with no idea what they are
    about, which is exactly the failure a table exists to prevent. */
 .dash-row .cell-name {
-  flex: 1 1 0;
-  min-width: 64px;
+  flex: 1.4 1 0;
+  min-width: 96px;
   overflow: hidden;
   text-overflow: ellipsis;
   display: flex;
@@ -6637,6 +5705,14 @@ mark.find-hit[data-current="true"] {
   text-overflow: ellipsis;
 }
 
+/* Beside a rail and a side bar there is not room for every column. These give
+   way before the session's own name does. */
+@container (max-width: 780px) {
+  .dash-row .cell-num[data-minor] {
+    display: none;
+  }
+}
+
 .dash-row .cell-sub {
   color: var(--fg-dim);
   font-size: 10px;
@@ -6652,7 +5728,7 @@ mark.find-hit[data-current="true"] {
 /* Grows with the name column rather than sitting at a fixed width: on a wide
    window the slack should go to the mark, not to empty air beside it. */
 .dash-row .cell-bar {
-  flex: 1 1 160px;
+  flex: 1 1 60px;
   min-width: 40px;
   display: flex;
   align-items: center;
@@ -6708,11 +5784,12 @@ mark.find-hit[data-current="true"] {
   min-width: 0;
 }
 
-/* The slot, not the mark: the 2px gap between slots is what separates bars, and
-   capping the mark keeps a 30-day view from painting six fat blocks. */
+/* The slots share the whole width, so the first and last dates under the plot
+   stand under the first and last day. The mark is what is capped: that keeps a
+   fortnight from painting fourteen fat blocks. */
 .chart-col {
   flex: 1 1 0;
-  max-width: 24px;
+  min-width: 0;
   height: 100%;
   display: flex;
   align-items: flex-end;
@@ -6721,6 +5798,7 @@ mark.find-hit[data-current="true"] {
 
 .chart-bar {
   width: 100%;
+  max-width: 28px;
   background: var(--blue);
   border-radius: 2px 2px 0 0;
 }
@@ -6760,7 +5838,7 @@ mark.find-hit[data-current="true"] {
   gap: 6px;
 }
 
-.chart-plot[data-sparse="true"] .chart-col {
+.chart-plot[data-sparse="true"] .chart-bar {
   max-width: 48px;
 }
 
@@ -7166,6 +6244,14 @@ mark.find-hit[data-current="true"] {
   font-size: 10px;
 }
 
+.menu-hint {
+  flex: 0 1 auto;
+  overflow: hidden;
+  color: var(--fg-dim);
+  font-size: var(--text-xs);
+  text-overflow: ellipsis;
+}
+
 .menu-row[data-cursor="true"] .menu-accel {
   color: var(--accent-fg);
 }
@@ -7250,7 +6336,7 @@ mark.find-hit[data-current="true"] {
 .update-notes {
   flex: 1;
   min-height: 0;
-  margin: 10px 14px 0;
+  margin: 10px var(--space-5) 0;
   /* The right padding is the scrollbar's lane. WebKitGTK draws an overlay bar,
      so without one it sits on the last word of every wrapped line; the box keeps
      its symmetric margin so the rule above still lines up with the sheet's other
@@ -7287,10 +6373,8 @@ mark.find-hit[data-current="true"] {
   flex: none;
 }
 
-/* `.setting-hint` is indented to clear the Settings pane's label column. This
-   sheet has no labels, so the hint starts where everything else in it does. */
 .update-hint {
-  margin-left: 14px;
+  padding: var(--space-3) var(--space-5) 0;
 }
 
 /* ---------- about and shortcuts sheets ---------- */
@@ -7299,7 +6383,7 @@ mark.find-hit[data-current="true"] {
   display: flex;
   align-items: baseline;
   gap: 8px;
-  padding: 12px 14px 0;
+  padding: 0 var(--space-5);
 }
 
 .about-name {
@@ -7324,43 +6408,26 @@ mark.find-hit[data-current="true"] {
   font-weight: 600;
 }
 
-.about-blurb {
-  margin: 4px 14px 10px;
+.sheet .about-blurb {
+  padding: 4px var(--space-5) 10px;
 }
 
 /* Wider key column than the status panel's: "identifier" does not fit in 62px. */
 .about-facts {
   grid-template-columns: 82px 1fr;
-  gap: 2px 10px;
-  padding: 0 14px;
+  gap: 4px 10px;
+  padding: 0 var(--space-5);
   font-size: 12px;
 }
 
-.about-actions {
-  padding-top: 12px;
-}
-
-/* The footer of a scrolling sheet has to read as a footer. Without the rule the
-   half-line the notes are clipped at sits directly against the buttons and the
-   whole sheet looks like overlapping text rather than something with more to
-   scroll. */
-.update .about-actions {
-  margin-top: 10px;
-  border-top: 1px solid var(--border);
-}
-
-.about-actions .toggle-button {
-  border-color: var(--border);
-}
-
-.shortcuts {
-  width: min(720px, 94vw);
+.sheet.shortcuts {
+  width: min(860px, 94vw);
 }
 
 .shortcuts-body {
-  max-height: 66vh;
+  min-height: 0;
   overflow-y: auto;
-  padding: 8px 14px 4px;
+  padding: 0 var(--space-5) var(--space-5);
   columns: 2;
   column-gap: 24px;
 }
@@ -7373,11 +6440,10 @@ mark.find-hit[data-current="true"] {
 .shortcut-title {
   padding-bottom: 3px;
   margin-bottom: 4px;
-  border-bottom: 1px solid var(--border);
+  border-bottom: 1px solid var(--border-subtle);
   color: var(--fg-bright);
-  font-size: 11px;
-  letter-spacing: 0.4px;
-  text-transform: uppercase;
+  font-size: var(--text-sm);
+  font-weight: 600;
 }
 
 .shortcut-row {

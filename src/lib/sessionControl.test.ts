@@ -10,7 +10,6 @@ import {
   planFork,
   planNewSession,
   planSchedule,
-  whenCaption,
   type ControlCaller,
 } from "./sessionControl";
 import type { ProjectGroup, SessionMeta } from "./types";
@@ -238,12 +237,16 @@ describe("describing and captions", () => {
     ]);
     expect(described[0].nextRun).toBe("2026-10-14T11:00:00.000Z");
     expect(described[1].nextRun).not.toBeNull();
+    expect(described.map((entry) => entry.paused)).toEqual([false, false]);
   });
 
-  it("says when", () => {
-    expect(whenCaption({ schedule: null, at: "2026-10-14T09:00:00Z" }, NOW)).toBe("due now");
-    expect(whenCaption({ schedule: null, at: "2026-10-14T11:00:00Z" }, NOW)).toMatch(/^once /);
-    expect(whenCaption({ schedule: null, at: null }, NOW)).toBeNull();
+  it("gives a paused prompt no next run, so a session does not wait on it", () => {
+    const list = [
+      prompt("once", { at: "2026-10-14T11:00:00.000Z", origin: "s-1", paused: true }),
+      prompt("daily", { schedule: "0 9 * * *", origin: "s-1", paused: true }),
+    ];
+    const described = describeScheduled(list, NOW, inChat);
+    expect(described.map((entry) => [entry.nextRun, entry.paused])).toEqual([[null, true], [null, true]]);
   });
 });
 
@@ -271,16 +274,18 @@ describe("controlSpawnMode", () => {
 
 describe("promptSpawnMode", () => {
   it("takes the mode picked in the editor, whoever made the prompt", () => {
-    expect(promptSpawnMode(prompt("a", { origin: "s-1", permissionMode: "bypassPermissions" }), "default", true)).toBe(
-      "bypassPermissions",
-    );
+    const picked = prompt("a", { schedule: "0 9 * * *", origin: "s-1", permissionMode: "bypassPermissions" });
+    expect(promptSpawnMode(picked, "default")).toBe("bypassPermissions");
   });
 
-  it("holds a timed run a session scheduled to controlSpawnMode", () => {
-    expect(promptSpawnMode(prompt("a", { origin: "s-1" }), "bypassPermissions", true)).toBe("default");
+  it("holds a timed prompt a session wrote to controlSpawnMode", () => {
+    const repeat = prompt("a", { schedule: "0 9 * * *", origin: "s-1" });
+    expect(promptSpawnMode(repeat, "bypassPermissions")).toBe("default");
+    const once = prompt("a", { at: "2026-11-16T09:00:00.000Z", origin: "s-1" });
+    expect(promptSpawnMode(once, "bypassPermissions")).toBe("default");
   });
 
   it("leaves a prompt made in the Prompts view on the app-wide mode", () => {
-    expect(promptSpawnMode(prompt("a"), "bypassPermissions", true)).toBeUndefined();
+    expect(promptSpawnMode(prompt("a", { schedule: "0 9 * * *" }), "bypassPermissions")).toBeUndefined();
   });
 });

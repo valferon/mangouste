@@ -1,10 +1,29 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { PERMISSION_MODES, modeLabel, modeMeaning } from "../lib/permissionModes";
 import type { SessionSurface } from "../lib/sessionSurface";
 import { SYSTEM, themesOfKind, type Theme } from "../lib/theme";
-import { PluginsPanel } from "./PluginsPanel";
+import { committedRoot } from "../lib/workspaceRoot";
 import { AccountsPanel } from "./AccountsPanel";
+import { PluginsPanel } from "./PluginsPanel";
+import { Setting, SwitchSetting } from "./SettingsControls";
+import { Sheet } from "./Sheet";
 
-export type SettingsSection = "general" | "accounts" | "plugins";
+export type SettingsSection =
+  | "general"
+  | "sessions"
+  | "notifications"
+  | "updates"
+  | "accounts"
+  | "plugins";
+
+const SECTIONS: readonly { id: SettingsSection; label: string }[] = [
+  { id: "general", label: "General" },
+  { id: "sessions", label: "Sessions" },
+  { id: "notifications", label: "Notifications" },
+  { id: "updates", label: "Git and updates" },
+  { id: "accounts", label: "Accounts" },
+  { id: "plugins", label: "Plugins" },
+];
 
 interface SettingsProps {
   theme: Theme;
@@ -23,6 +42,10 @@ interface SettingsProps {
   onAlertNeedsYou: (on: boolean) => void;
   alertTurnDone: boolean;
   onAlertTurnDone: (on: boolean) => void;
+  wordWrap: boolean;
+  onWordWrap: (on: boolean) => void;
+  blame: boolean;
+  onBlame: (on: boolean) => void;
   workspaceRoot: string;
   onWorkspaceRoot: (root: string) => void;
   /** The repo in front, for the Plugins panel's project and local scopes. */
@@ -32,250 +55,202 @@ interface SettingsProps {
   onClose: () => void;
 }
 
-const PERMISSION_MODES = ["default", "acceptEdits", "plan", "bypassPermissions"];
-
-export function Settings({
-  theme,
-  onTheme,
-  sessionSurface,
-  onSessionSurface,
-  permissionMode,
-  onPermissionMode,
-  restoreTabs,
-  onRestoreTabs,
-  upstreamWatch,
-  onUpstreamWatch,
-  updateCheck,
-  onUpdateCheck,
-  alertNeedsYou,
-  onAlertNeedsYou,
-  alertTurnDone,
-  onAlertTurnDone,
-  workspaceRoot,
-  onWorkspaceRoot,
-  repoPath,
-  initialSection = "general",
-  onClose,
-}: SettingsProps) {
-  const [section, setSection] = useState<SettingsSection>(initialSection);
-  // Stamping is the App's job: it already applies `theme` in an effect, so
-  // painting here too would write the preference twice per change.
-  const setTheme = onTheme;
-
+/**
+ * The workspace root, edited as a draft: each commit is saved and scanned, so
+ * it is one commit per path and not one per key.
+ *
+ * Committed on Enter, on blur, and when the field goes away. The last covers
+ * the ways of closing the dialog that never blur it: the scrim, and its chord.
+ */
+function WorkspaceRootField({
+  id,
+  root,
+  onCommit,
+}: {
+  id: string;
+  root: string;
+  onCommit: (root: string) => void;
+}) {
+  /** Null while nothing is being typed, so a root set elsewhere shows through. */
+  const [draft, setDraft] = useState<string | null>(null);
+  const commit = () => {
+    const next = draft === null ? null : committedRoot(draft, root);
+    setDraft(null);
+    if (next !== null) onCommit(next);
+  };
+  const commitRef = useRef(commit);
+  useEffect(() => {
+    commitRef.current = commit;
+  });
+  useEffect(() => () => commitRef.current(), []);
   return (
-    <div
-      className="quickopen-scrim"
-      onMouseDown={(event) => event.button === 0 && onClose()}
-    >
-      <div
-        className="settings"
-        data-section={section}
-        onMouseDown={(event) => event.stopPropagation()}
-      >
-        <div className="pane-header">
-          <span>Settings</span>
-          <div className="segmented settings-sections">
-            <button data-active={section === "general"} onClick={() => setSection("general")}>
-              general
-            </button>
-            <button data-active={section === "accounts"} onClick={() => setSection("accounts")}>
-              accounts
-            </button>
-            <button data-active={section === "plugins"} onClick={() => setSection("plugins")}>
-              plugins
-            </button>
-          </div>
-          <div className="actions">
-            <button className="toggle-button" onClick={onClose}>
-              ×
-            </button>
-          </div>
-        </div>
+    <input
+      id={id}
+      className="setting-input"
+      value={draft ?? root}
+      onChange={(event) => setDraft(event.target.value)}
+      onBlur={commit}
+      onKeyDown={(event) => event.key === "Enter" && commit()}
+      spellCheck={false}
+    />
+  );
+}
 
-        {section === "plugins" && <PluginsPanel cwd={repoPath} />}
-
-        {section === "accounts" && <AccountsPanel />}
-
-        {section === "general" && (
-          <>
-            <div className="setting-row">
-              <label>Color theme</label>
-              <select value={theme} onChange={(event) => setTheme(event.target.value)}>
-                <option value={SYSTEM}>Follow desktop</option>
-                <optgroup label="Dark">
-                  {themesOfKind("dark").map((option) => (
-                    <option key={option.id} value={option.id}>
-                      {option.label}
-                    </option>
-                  ))}
-                </optgroup>
-                <optgroup label="Light">
-                  {themesOfKind("light").map((option) => (
-                    <option key={option.id} value={option.id}>
-                      {option.label}
-                    </option>
-                  ))}
-                </optgroup>
-              </select>
-            </div>
-            <p className="setting-hint">
-              Replicas of the themes shipped with VS Code, plus Monokai++ and One Monokai from
-              their extensions. <code>Follow desktop</code> tracks your desktop's light/dark
-              preference live, painting Dark+ or Light+.
-            </p>
-
-            <div className="setting-row">
-              <label>Sessions run in</label>
-              <div className="segmented">
-                <button
-                  data-active={sessionSurface === "chat"}
-                  onClick={() => onSessionSurface("chat")}
-                >
-                  app chat
-                </button>
-                <button
-                  data-active={sessionSurface === "terminal"}
-                  onClick={() => onSessionSurface("terminal")}
-                >
-                  terminal
-                </button>
-              </div>
-            </div>
-            <p className="setting-hint">
-              <code>terminal</code> puts <code>claude</code> itself in the session tab,
-              in place of the chat pane — its own prompts, <code>/</code> commands,
-              statusline and config, in a real shell. Same strip, same tabs; the
-              terminal panel at the bottom is untouched and stays for shells. Applies
-              to the next session opened, not to tabs already up. The Sessions rail
-              watches both: it reads the transcripts on disk and does not care which
-              one wrote them.
-            </p>
-
-            <div className="setting-row">
-              <label>Default permission mode</label>
-              <select value={permissionMode} onChange={(e) => onPermissionMode(e.target.value)}>
-                {PERMISSION_MODES.map((mode) => (
-                  <option key={mode} value={mode}>
-                    {mode}
-                  </option>
-                ))}
-              </select>
-            </div>
-            <p className="setting-hint">
-              Applied to newly started sessions in the chat pane. <code>default</code> stalls
-              in this app: permission prompts are not answered yet. Sessions run in the
-              terminal are left alone — nothing here is passed to <code>claude</code> there.
-            </p>
-
-            <div className="setting-row">
-              <label>Restore sessions on startup</label>
-              <div className="segmented">
-                <button data-active={restoreTabs} onClick={() => onRestoreTabs(true)}>
-                  on
-                </button>
-                <button data-active={!restoreTabs} onClick={() => onRestoreTabs(false)}>
-                  off
-                </button>
-              </div>
-            </div>
-            <p className="setting-hint">
-              Restored sessions come back as tabs, but a tab does not start its{" "}
-              <code>claude</code> process or read its transcript until you open it.
-            </p>
-
-            <div className="setting-row">
-              <label>Check for upstream changes</label>
-              <div className="segmented">
-                <button data-active={upstreamWatch} onClick={() => onUpstreamWatch(true)}>
-                  on
-                </button>
-                <button data-active={!upstreamWatch} onClick={() => onUpstreamWatch(false)}>
-                  off
-                </button>
-              </div>
-            </div>
-            <p className="setting-hint">
-              Runs <code>git fetch --all --prune</code> when a repo is opened and every five
-              minutes after, so the branch chip in the status bar knows what is waiting
-              upstream. Opening a repo with commits waiting offers to pull them, once per set
-              of commits; the later checks light the <code>pull</code> button instead of
-              interrupting. Fetching only writes remote-tracking refs — your branches and
-              worktree are untouched. Off keeps the chip and its counts, which then move only
-              when you fetch yourself.
-            </p>
-
-            <div className="setting-row">
-              <label>Check for mangouste updates</label>
-              <div className="segmented">
-                <button data-active={updateCheck} onClick={() => onUpdateCheck(true)}>
-                  on
-                </button>
-                <button data-active={!updateCheck} onClick={() => onUpdateCheck(false)}>
-                  off
-                </button>
-              </div>
-            </div>
-            <p className="setting-hint">
-              Asks GitHub for this project's latest published release once shortly after
-              launch and every six hours after, and lights a chip in the status bar when
-              there is a newer one. An anonymous <code>GET</code> of a public endpoint —
-              nothing about you, your repos or your sessions is sent, and the version you
-              are on is compared here rather than there. Downloads open in your browser;
-              this app never replaces itself. Off stops the polling only:{" "}
-              <code>Help ▸ Check for Updates…</code> still works, and so does the{" "}
-              <code>What's new</code> sheet after you install a new build.
-            </p>
-
-            <div className="setting-row">
-              <label>Notify when a session wants you</label>
-              <div className="segmented">
-                <button data-active={alertNeedsYou} onClick={() => onAlertNeedsYou(true)}>
-                  on
-                </button>
-                <button data-active={!alertNeedsYou} onClick={() => onAlertNeedsYou(false)}>
-                  off
-                </button>
-              </div>
-            </div>
-            <p className="setting-hint">
-              Raises a desktop notification when a session becomes <code>awaiting</code> —
-              blocked on a question — or <code>interrupted</code>, cut off mid-turn. Only on
-              the change: a session that was already waiting when the app started says
-              nothing, and neither does the session you have open in front of you. With two
-              windows open only one notifies.
-            </p>
-
-            <div className="setting-row">
-              <label>Notify when a turn finishes</label>
-              <div className="segmented">
-                <button data-active={alertTurnDone} onClick={() => onAlertTurnDone(true)}>
-                  on
-                </button>
-                <button data-active={!alertTurnDone} onClick={() => onAlertTurnDone(false)}>
-                  off
-                </button>
-              </div>
-            </div>
-            <p className="setting-hint">
-              Every clean end, not just the ones that ask you something. Off by default —
-              with several sessions running this fires constantly, and the rail already
-              marks a finished session <code>pendingReview</code> until you read it. For
-              anything beyond a toast, the same status changes can run your own commands:
-              see <code>~/.config/mangouste/hooks.json</code> in the README.
-            </p>
-
-            <div className="setting-row">
-              <label>Workspace root</label>
-              <input
-                value={workspaceRoot}
-                onChange={(e) => onWorkspaceRoot(e.target.value)}
-                spellCheck={false}
-              />
-            </div>
-            <p className="setting-hint">Scanned for git repos to offer in Ctrl+P.</p>
-          </>
+function GeneralSection(props: SettingsProps) {
+  const themes = (kind: "dark" | "light") =>
+    themesOfKind(kind).map((option) => (
+      <option key={option.id} value={option.id}>
+        {option.label}
+      </option>
+    ));
+  return (
+    <>
+      <Setting title="Color theme" what="Follow desktop switches with your desktop's light or dark preference.">
+        {(id) => (
+          <select id={id} value={props.theme} onChange={(event) => props.onTheme(event.target.value)}>
+            <option value={SYSTEM}>Follow desktop</option>
+            <optgroup label="Dark">{themes("dark")}</optgroup>
+            <optgroup label="Light">{themes("light")}</optgroup>
+          </select>
         )}
+      </Setting>
+      <Setting title="Workspace root" what="Scanned for git repos, which Ctrl+P then offers.">
+        {(id) => <WorkspaceRootField id={id} root={props.workspaceRoot} onCommit={props.onWorkspaceRoot} />}
+      </Setting>
+      <SwitchSetting
+        title="Wrap long lines"
+        what="In the file editor. Alt+Z switches it too."
+        on={props.wordWrap}
+        onChange={props.onWordWrap}
+      />
+      <SwitchSetting
+        title="Git blame"
+        what="A column beside the code with who last changed each line, and when."
+        on={props.blame}
+        onChange={props.onBlame}
+      />
+    </>
+  );
+}
+
+function SessionsSection(props: SettingsProps) {
+  return (
+    <>
+      <Setting
+        title="Sessions run in"
+        what={
+          <>
+            Terminal puts <code>claude</code> itself in the tab, with its own prompts, commands and status line.
+            Applies to the next session opened.
+          </>
+        }
+      >
+        {(id) => (
+          <div className="segmented" id={id} role="group">
+            {(["chat", "terminal"] as const).map((surface) => (
+              <button
+                key={surface}
+                data-active={props.sessionSurface === surface}
+                onClick={() => props.onSessionSurface(surface)}
+              >
+                {surface === "chat" ? "App chat" : "Terminal"}
+              </button>
+            ))}
+          </div>
+        )}
+      </Setting>
+      <Setting
+        title="Default permission mode"
+        what={`New app chat sessions start in it. ${modeLabel(props.permissionMode)}: ${modeMeaning(props.permissionMode)}.`}
+      >
+        {(id) => (
+          <select id={id} value={props.permissionMode} onChange={(event) => props.onPermissionMode(event.target.value)}>
+            {PERMISSION_MODES.map((mode) => (
+              <option key={mode} value={mode}>
+                {modeLabel(mode)}
+              </option>
+            ))}
+          </select>
+        )}
+      </Setting>
+      <SwitchSetting
+        title="Restore sessions on startup"
+        what="As tabs. None of them starts until you open it."
+        on={props.restoreTabs}
+        onChange={props.onRestoreTabs}
+      />
+    </>
+  );
+}
+
+function NotificationsSection(props: SettingsProps) {
+  return (
+    <>
+      <SwitchSetting
+        title="When a session needs you"
+        what="It asked a question, or was cut off mid-turn. Not for the session you are looking at."
+        on={props.alertNeedsYou}
+        onChange={props.onAlertNeedsYou}
+      />
+      <SwitchSetting
+        title="When a turn finishes"
+        what="Every one of them. With several sessions running that is often."
+        on={props.alertTurnDone}
+        onChange={props.onAlertTurnDone}
+      />
+      <p className="setting-note">
+        The same changes can run commands of your own, from <code>~/.config/mangouste/hooks.json</code>. The README
+        has the format.
+      </p>
+    </>
+  );
+}
+
+function UpdatesSection(props: SettingsProps) {
+  return (
+    <>
+      <SwitchSetting
+        title="Check for upstream changes"
+        what={
+          <>
+            Runs <code>git fetch --all --prune</code> when a repo is opened and every five minutes. Your branches and
+            files are untouched; it offers to pull when there is something new.
+          </>
+        }
+        on={props.upstreamWatch}
+        onChange={props.onUpstreamWatch}
+      />
+      <SwitchSetting
+        title="Check for new versions of mangouste"
+        what="Asks GitHub for the latest release every six hours, and sends nothing about you. It never installs by itself."
+        on={props.updateCheck}
+        onChange={props.onUpdateCheck}
+      />
+    </>
+  );
+}
+
+export function Settings(props: SettingsProps) {
+  const [section, setSection] = useState<SettingsSection>(props.initialSection ?? "general");
+  return (
+    <Sheet title="Settings" className="settings-sheet" onClose={props.onClose}>
+      <div className="settings-body">
+        <nav className="settings-nav" aria-label="Settings sections">
+          {SECTIONS.map(({ id, label }) => (
+            <button key={id} type="button" data-active={section === id} onClick={() => setSection(id)}>
+              {label}
+            </button>
+          ))}
+        </nav>
+        <div className="settings-page" data-section={section}>
+          {section === "general" && <GeneralSection {...props} />}
+          {section === "sessions" && <SessionsSection {...props} />}
+          {section === "notifications" && <NotificationsSection {...props} />}
+          {section === "updates" && <UpdatesSection {...props} />}
+          {section === "accounts" && <AccountsPanel />}
+          {section === "plugins" && <PluginsPanel cwd={props.repoPath} />}
+        </div>
       </div>
-    </div>
+    </Sheet>
   );
 }

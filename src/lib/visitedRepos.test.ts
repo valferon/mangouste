@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
+  applyVisit,
   cleanVisits,
+  dropVisit,
   MAX_VISITED,
   mergeVisits,
   projectDirName,
@@ -155,5 +157,20 @@ describe("mergeVisits", () => {
     expect(
       mergeVisits({ "/data/ws/app": NOW, "/home/u/ws/app": NOW - HOUR, "/w/b": NOW - 2 * HOUR }, rename),
     ).toEqual({ "/home/u/ws/app": NOW, "/w/b": NOW - 2 * HOUR });
+  });
+});
+
+describe("applyVisit and dropVisit", () => {
+  it("adds one repo to whatever is stored, another window's visits included", () => {
+    expect(applyVisit({ "/theirs": 5 }, "/mine", 9)).toEqual({ "/theirs": 5, "/mine": 9 });
+  });
+
+  it("reports no change for a re-stamp in the same millisecond or an unknown repo", () => {
+    expect(applyVisit({ "/a": 9 }, "/a", 9)).toBeNull();
+    expect(dropVisit({ "/a": 9 }, "/b")).toBeNull();
+  });
+
+  it("forgets only the named repo", () => {
+    expect(dropVisit({ "/a": 1, "/b": 2 }, "/a")).toEqual({ "/b": 2 });
   });
 });

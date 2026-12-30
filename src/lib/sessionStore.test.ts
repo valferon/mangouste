@@ -1,5 +1,7 @@
-import { describe, expect, it } from "vitest";
-import { cleanFlags, cleanMarks, pinnedFirst } from "./sessionStore";
+import { describe, expect, it, vi } from "vitest";
+import { KEYS } from "./persist";
+import { applyFlag, applyMark, cleanFlags, cleanMarks, pinnedFirst } from "./sessionStore";
+import { readShared, updateShared } from "./sharedMap";
 
 /**
  * These two guards stand between `localStorage` and every status dot in the
@@ -77,5 +79,45 @@ describe("pinnedFirst", () => {
       "c",
       "d",
     ]);
+  });
+});
+
+/**
+ * Every window holds its own copy of these maps over one shared store, so what
+ * is worth pinning is that a change made in one is not undone by the next.
+ */
+describe("two windows on one store", () => {
+  const stub = () => {
+    const map = new Map<string, string>();
+    vi.stubGlobal("localStorage", {
+      getItem: (key: string) => map.get(key) ?? null,
+      setItem: (key: string, value: string) => void map.set(key, value),
+    });
+  };
+
+  it("keeps the session window A archived when window B archives another", () => {
+    stub();
+    const key = KEYS.overlay.sessionsArchived;
+    const a = readShared(key, cleanFlags);
+    const b = readShared(key, cleanFlags);
+    updateShared(key, cleanFlags, a, (stored) => applyFlag(stored, "x", true));
+    const after = updateShared(key, cleanFlags, b, (stored) => applyFlag(stored, "y", true));
+    expect(after).toEqual({ x: true, y: true });
+    expect(readShared(key, cleanFlags)).toEqual({ x: true, y: true });
+  });
+
+  it("keeps read marks the same way", () => {
+    stub();
+    const key = KEYS.overlay.sessionsSeen;
+    const mark = { w: 10, seenAt: 20, unread: 0 };
+    updateShared(key, cleanMarks, {}, (stored) => applyMark(stored, "x", mark));
+    updateShared(key, cleanMarks, {}, (stored) => applyMark(stored, "y", mark));
+    expect(readShared(key, cleanMarks)).toEqual({ x: mark, y: mark });
+  });
+
+  it("clears a flag without touching the others or the map it was given", () => {
+    const before = { x: true, y: true };
+    expect(applyFlag(before, "x", false)).toEqual({ y: true });
+    expect(before).toEqual({ x: true, y: true });
   });
 });

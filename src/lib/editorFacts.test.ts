@@ -1,46 +1,19 @@
 import { describe, expect, it } from "vitest";
 
 import {
-  caretAt,
   clearEditorFacts,
   currentEditorFacts,
+  describeCaret,
   describeIndent,
   detectEol,
   detectIndent,
-  factsFor,
   languageName,
   publishEditorFacts,
   subscribeEditorFacts,
+  toDiskText,
+  type EditorFacts,
 } from "./editorFacts";
-
-describe("caretAt", () => {
-  const text = "one\ntwo\nthree";
-
-  it("counts from one, as editors do", () => {
-    expect(caretAt(text, 0)).toEqual({ line: 1, column: 1 });
-  });
-
-  it("finds the line the offset is on", () => {
-    expect(caretAt(text, 4)).toEqual({ line: 2, column: 1 });
-    expect(caretAt(text, 6)).toEqual({ line: 2, column: 3 });
-    expect(caretAt(text, text.length)).toEqual({ line: 3, column: 6 });
-  });
-
-  it("does not count a CRLF's carriage return as a column", () => {
-    // The caret looks like it is after `one`, so column 4 is what it must say.
-    expect(caretAt("one\r\ntwo", 3)).toEqual({ line: 1, column: 4 });
-    expect(caretAt("one\r\ntwo", 5)).toEqual({ line: 2, column: 1 });
-  });
-
-  it("clamps an offset outside the buffer", () => {
-    expect(caretAt(text, -5)).toEqual({ line: 1, column: 1 });
-    expect(caretAt(text, 9999)).toEqual({ line: 3, column: 6 });
-  });
-
-  it("handles an empty buffer", () => {
-    expect(caretAt("", 0)).toEqual({ line: 1, column: 1 });
-  });
-});
+import { asFieldText } from "./matchTarget";
 
 describe("detectEol", () => {
   it("reads the first line ending in the file", () => {
@@ -59,9 +32,37 @@ describe("detectEol", () => {
   });
 });
 
+describe("toDiskText", () => {
+  it("puts a CRLF file's line endings back", () => {
+    const raw = "one\r\ntwo\r\n\r\nthree";
+    expect(toDiskText(asFieldText(raw), detectEol(raw))).toBe(raw);
+  });
+
+  it("does not touch LF text", () => {
+    const raw = "one\ntwo\n";
+    expect(toDiskText(asFieldText(raw), detectEol(raw))).toBe(raw);
+  });
+});
+
 describe("detectIndent", () => {
   it("reports tabs when a leading run has one", () => {
     expect(detectIndent("if x:\n\tpass\n")).toEqual({ kind: "tabs", size: 4 });
+  });
+
+  it("is not thrown by a block comment's continuation lines", () => {
+    expect(detectIndent("/**\n * a\n * b\n * c\n */\nf() {\n    x;\n}\n")).toEqual({
+      kind: "spaces",
+      size: 4,
+    });
+    const css = "/* one\n   two */\n.a {\n    b: c;\n    d: e;\n}\n";
+    expect(detectIndent(css)).toEqual({ kind: "spaces", size: 4 });
+  });
+
+  it("measures a nested line from the one around it", () => {
+    expect(detectIndent("a\n    b\n        c\n            d\n")).toEqual({
+      kind: "spaces",
+      size: 4,
+    });
   });
 
   it("takes the smallest indent, not the first one seen", () => {
@@ -100,34 +101,59 @@ describe("languageName", () => {
   });
 });
 
-describe("factsFor", () => {
-  it("derives the whole row in one pass", () => {
-    expect(factsFor("/r/a.ts", "const a = 1;\n  const b = 2;\n", 15)).toEqual({
-      path: "/r/a.ts",
-      line: 2,
-      column: 3,
-      eol: "LF",
-      indent: { kind: "spaces", size: 2 },
-      language: "TypeScript",
-    });
+describe("describeCaret", () => {
+  const at = { line: 12, column: 4, selected: 0, carets: 1 };
+
+  it("gives the position, and what is selected", () => {
+    expect(describeCaret(at)).toBe("Ln 12, Col 4");
+    expect(describeCaret({ ...at, selected: 7 })).toBe("Ln 12, Col 4 (7 selected)");
   });
+
+  it("counts carets once there are several", () => {
+    expect(describeCaret({ ...at, carets: 3 })).toBe("3 selections");
+    expect(describeCaret({ ...at, carets: 3, selected: 9 })).toBe("3 selections (9 selected)");
+  });
+});
+
+const factsOf = (path: string): EditorFacts => ({
+  path,
+  line: 1,
+  column: 2,
+  eol: "LF",
+  indent: { kind: "spaces", size: 2 },
+  language: "TypeScript",
+  selected: 0,
+  carets: 1,
 });
 
 describe("the store", () => {
   it("notifies subscribers and hands back what was published", () => {
     let calls = 0;
     const stop = subscribeEditorFacts(() => (calls += 1));
-    const facts = factsFor("/r/a.ts", "x", 1);
+    const facts = factsOf("/r/a.ts");
     publishEditorFacts(facts);
     expect(calls).toBe(1);
     expect(currentEditorFacts()).toEqual(facts);
     stop();
   });
 
+  it("says nothing when nothing it shows has changed", () => {
+    // The editor reports on every selection event, and most move nothing.
+    let calls = 0;
+    publishEditorFacts(factsOf("/r/same.ts"));
+    const stop = subscribeEditorFacts(() => (calls += 1));
+    publishEditorFacts(factsOf("/r/same.ts"));
+    expect(calls).toBe(0);
+    publishEditorFacts({ ...factsOf("/r/same.ts"), line: 2 });
+    expect(calls).toBe(1);
+    stop();
+    clearEditorFacts("/r/same.ts");
+  });
+
   it("clears only the file it was asked about", () => {
     // Two editors change places and both fire; a clear from the one going
     // hidden must not blank the row for the one now in front.
-    publishEditorFacts(factsFor("/r/front.ts", "x", 1));
+    publishEditorFacts(factsOf("/r/front.ts"));
     clearEditorFacts("/r/hidden.ts");
     expect(currentEditorFacts()?.path).toBe("/r/front.ts");
     clearEditorFacts("/r/front.ts");
@@ -138,7 +164,7 @@ describe("the store", () => {
     let calls = 0;
     const stop = subscribeEditorFacts(() => (calls += 1));
     stop();
-    publishEditorFacts(factsFor("/r/a.ts", "x", 1));
+    publishEditorFacts(factsOf("/r/a.ts"));
     expect(calls).toBe(0);
     clearEditorFacts("/r/a.ts");
   });

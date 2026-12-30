@@ -14,6 +14,7 @@
 import { insertAtCaret, isEditable, type Editable } from "./editing";
 import { primaryGet, primarySet } from "./ipc";
 import { isMac } from "./platform";
+import { richFieldAt } from "./richField";
 
 /** Selections settle in bursts while dragging; only the settled value is published. */
 const PUBLISH_DELAY_MS = 120;
@@ -37,6 +38,7 @@ const RESTORE_DELAYS_MS = [60, 250];
 type Snapshot =
   | { kind: "editable"; element: Editable; start: number; end: number; text: string }
   | { kind: "range"; range: Range; text: string }
+  | { kind: "rich"; restore: () => void; text: string }
   | null;
 
 function snapshotSelection(): Snapshot {
@@ -47,6 +49,12 @@ function snapshotSelection(): Snapshot {
     if (end > start) {
       return { kind: "editable", element: active, start, end, text: active.value.slice(start, end) };
     }
+  }
+  // Before the page's own selection, which holds only the lines on screen.
+  const rich = richFieldAt(active);
+  if (rich) {
+    const text = rich.selection();
+    return text ? { kind: "rich", restore: rich.remember(), text } : null;
   }
   const selection = window.getSelection();
   const text = selection?.toString() ?? "";
@@ -80,6 +88,10 @@ function currentSelection(): string {
  */
 function restoreSelection(snapshot: Snapshot) {
   if (!snapshot) return;
+  if (snapshot.kind === "rich") {
+    snapshot.restore();
+    return;
+  }
   if (currentSelection() === snapshot.text) return;
 
   if (snapshot.kind === "editable") {
@@ -143,6 +155,19 @@ export function installPrimarySelectionBridge(): () => void {
     if (event.button !== 1) return;
     middleDownAt = event.timeStamp;
     const target = event.target;
+    const rich = richFieldAt(target);
+    if (rich) {
+      if (rich.readOnly) return;
+      // Stopped as well: the editor takes any mousedown as the start of a
+      // selection, and this one is a paste.
+      event.preventDefault();
+      event.stopPropagation();
+      const { clientX, clientY } = event;
+      void primaryGet().then((text) => {
+        if (text) rich.insertAt(clientX, clientY, text);
+      });
+      return;
+    }
     if (!isEditable(target)) return;
     // Stop WebKit's own middle-click handling (autoscroll, or a duplicate paste).
     event.preventDefault();
@@ -153,7 +178,8 @@ export function installPrimarySelectionBridge(): () => void {
 
   // Middle-click also emits `auxclick`; swallow it so nothing double-handles.
   const onAuxClick = (event: MouseEvent) => {
-    if (event.button === 1 && isEditable(event.target)) event.preventDefault();
+    if (event.button !== 1) return;
+    if (isEditable(event.target) || richFieldAt(event.target)) event.preventDefault();
   };
 
   /**

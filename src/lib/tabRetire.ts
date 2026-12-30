@@ -17,6 +17,12 @@
  * a tab alive because you glanced at it last Tuesday, which is exactly the tab
  * this is meant to retire.
  *
+ * What the watermark cannot see is a session that was only just picked up. It
+ * scans as old until `claude` writes its first new record, so a follow-up sent
+ * into a three-day-old session had its process killed on the next scan, before
+ * the turn began. Hence the short grace below, and the draft test: both are
+ * facts about this window, which no transcript carries.
+ *
  * Everything here is a pure decision over a snapshot. The closing lives in
  * `App.tsx`, because closing a chat tab means killing the process behind it and
  * that is not a decision a helper should be making on its own.
@@ -37,19 +43,24 @@ import type { Tab } from "./tabs";
 export const RETIRE_AFTER_MS = 48 * 60 * 60 * 1000;
 
 /**
+ * How long a tab is left alone after it was handed a turn or left the front.
+ *
+ * Long enough for a slow resume to write its first record, and to go and look
+ * something up in another tab. Not longer: a tab that was only glanced at is
+ * still one to retire, an hour later rather than two days.
+ */
+export const GRACE_MS = 60 * 60 * 1000;
+
+/**
  * Statuses that outrank the clock, however old the watermark is.
  *
  * `active` and `awaiting` are self-evident — a turn is running, or the CLI is
  * blocked on a permission answer, and killing either loses work in flight.
- * `pendingReview` is the one worth spelling out: it means "this finished while
- * you were looking elsewhere and you have not read it yet". Retiring it would
- * throw away the exact thing it is holding the tab open to show you.
+ * `pendingReview` belongs with them but is not here, because the scan never
+ * says it: it is the overlay's word, and a session quiet for two days scans as
+ * plain `idle` whether you read it or not. `isSeen` below is what asks.
  */
-const KEEP_STATUS: ReadonlySet<SessionStatus> = new Set<SessionStatus>([
-  "active",
-  "awaiting",
-  "pendingReview",
-]);
+const KEEP_STATUS: ReadonlySet<SessionStatus> = new Set<SessionStatus>(["active", "awaiting"]);
 
 /** The scan's sessions keyed by id, which is how a tab names the one it holds. */
 export function sessionsById(groups: readonly ProjectGroup[]): Map<string, SessionMeta> {
@@ -95,10 +106,31 @@ export interface RetireSnapshot {
    * search box into killing thirty processes.
    */
   isArchived: (id: string) => boolean;
+  /**
+   * Whether you have seen all of it: `hasBeenSeen` in `lastShown.ts`. A session
+   * that finished while you were looking elsewhere, or that you marked unread,
+   * keeps its tab: retiring it would throw away the exact thing it is holding
+   * the tab open to show you.
+   */
+  isSeen: (session: SessionMeta) => boolean;
+  /**
+   * When each tab was last handed a turn to send, by tab id.
+   *
+   * Held in memory by the caller, so tabs restored at launch have no entry and
+   * the launch sweep still clears them.
+   */
+  handedAt?: ReadonlyMap<string, number>;
+  /** When each tab was last on screen, for the ones no longer there. */
+  leftAt?: ReadonlyMap<string, number>;
+  /** Whether a tab's composer holds something typed and not sent. */
+  hasDraft?: (tabId: string) => boolean;
   now: number;
   /** Overridable so the tests do not have to sleep for two days. */
   afterMs?: number;
 }
+
+const inGrace = (at: number | undefined, now: number): boolean =>
+  at !== undefined && now - at <= GRACE_MS;
 
 /**
  * The ids to close, oldest watermark first.
@@ -123,6 +155,8 @@ export function retirableTabs(snapshot: RetireSnapshot): string[] {
     // another one on the next repo switch.
     if (tab.sessionId === null) continue;
     if (isPinned(tab.sessionId)) continue;
+    // The text is nowhere but in the pane, so closing the tab deletes it.
+    if (snapshot.hasDraft?.(tab.id)) continue;
 
     const session = sessions.get(tab.sessionId);
     if (session === undefined) continue;
@@ -130,9 +164,19 @@ export function retirableTabs(snapshot: RetireSnapshot): string[] {
     // mid-turn is a statement about what happens next, not a licence to kill
     // the turn running now. The tab goes on the first sweep after it settles.
     if (KEEP_STATUS.has(session.status)) continue;
-    // Archived skips the clock. The pin check above still wins, matching the
-    // pane, which tests `isPinned` before `isArchived` for the same reason.
-    if (!isArchived(tab.sessionId) && now - session.lastActivityMs <= afterMs) continue;
+    // Handed a turn the transcript does not show yet. Ahead of the archive
+    // check too: a follow-up can be scheduled into an archived session. Once
+    // the turn is on disk the watermark speaks for itself again.
+    const handed = snapshot.handedAt?.get(tab.id);
+    if (handed !== undefined && session.lastActivityMs < handed && inGrace(handed, now)) continue;
+    // Archived skips the clock, and with it the two tests that only soften the
+    // clock. The pin check above still wins, matching the pane, which tests
+    // `isPinned` before `isArchived` for the same reason.
+    if (!isArchived(tab.sessionId)) {
+      if (now - session.lastActivityMs <= afterMs) continue;
+      if (inGrace(snapshot.leftAt?.get(tab.id), now)) continue;
+      if (!snapshot.isSeen(session)) continue;
+    }
 
     stale.push({ id: tab.id, at: session.lastActivityMs });
   }

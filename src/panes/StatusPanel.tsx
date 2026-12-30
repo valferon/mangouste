@@ -1,8 +1,9 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { accountSet, fetchUsage, gitStatus, onAccountChanged } from "../lib/ipc";
+import { Fragment, memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { accountSet, fetchUsage, gitTracking, onAccountChanged } from "../lib/ipc";
 import type { ClaudeUsage, ProjectGroup } from "../lib/types";
 import { accountLabel, accountTitle, useAccounts } from "../lib/accounts";
 import { copyText } from "../lib/editing";
+import { RefreshIcon } from "../lib/icons";
 import { KEYS, readString, writeString } from "../lib/persist";
 import { useMenu, type MenuEntry } from "../lib/menu";
 import { useFlags } from "../lib/sessionFlagsContext";
@@ -23,6 +24,12 @@ interface StatusPanelProps {
   stats: ChatStats;
   /** Opens Settings on its Accounts section, from the switcher's menu. */
   onManageAccounts?: () => void;
+  /**
+   * Bumped when the active repo's refs moved, by this app or by anyone else:
+   * the status bar's chip polls them and says so. Saves the panel a poll of its
+   * own to keep the branch row right.
+   */
+  refreshToken?: number;
 }
 
 /** Usage reads an OAuth token, so it stays opt-in and off by default. */
@@ -56,7 +63,7 @@ function UsageBar({
   // Severity mirrors how the number is actually read: fine, watch it, act now.
   const severity = percent >= 90 ? "critical" : percent >= 75 ? "warn" : "ok";
   return (
-    <div className="usage-row" title={`${percent}% — ${label}`}>
+    <div className="usage-row" title={`${label}: ${percent}%`}>
       <span className="usage-glyph" data-severity={severity}>
         {severity === "ok" ? "✓" : "⚠"}
       </span>
@@ -73,13 +80,28 @@ function UsageBar({
   );
 }
 
+/** What the rail holds, by status. A zero is left out: nothing is waiting there. */
+const TALLIES = [
+  { status: "awaiting", label: "need you" },
+  { status: "active", label: "active" },
+  { status: "pendingReview", label: "to review" },
+  { status: "interrupted", label: "cut off" },
+  { status: "finished", label: "done" },
+] as const;
+
 /**
  * Usage windows and current-session facts, above the session list.
  *
  * Everything except the usage windows is derived locally from data already in
  * the app; only the windows require a network call.
  */
-export const StatusPanel = memo(function StatusPanel({ groups, cwd, stats, onManageAccounts }: StatusPanelProps) {
+export const StatusPanel = memo(function StatusPanel({
+  groups,
+  cwd,
+  stats,
+  onManageAccounts,
+  refreshToken = 0,
+}: StatusPanelProps) {
   const menu = useMenu();
   const [usageEnabled, setUsageEnabled] = useState(
     () => readString(USAGE_ENABLED_KEY) === "true",
@@ -188,9 +210,10 @@ export const StatusPanel = memo(function StatusPanel({ groups, cwd, stats, onMan
   useEffect(() => {
     if (!cwd) return;
     let cancelled = false;
-    gitStatus(cwd)
-      .then((status) => {
-        if (!cancelled) setBranch(status.branch);
+    // Refs only: a status would walk the worktree for one branch name.
+    gitTracking(cwd)
+      .then((tracking) => {
+        if (!cancelled) setBranch(tracking.branch);
       })
       .catch(() => {
         if (!cancelled) setBranch(null);
@@ -198,7 +221,8 @@ export const StatusPanel = memo(function StatusPanel({ groups, cwd, stats, onMan
     return () => {
       cancelled = true;
     };
-  }, [cwd]);
+    // `refreshToken` is a dep and nothing reads its value: a bump is the signal.
+  }, [cwd, refreshToken]);
 
   // Counted through the shared overlay, not off the raw wire status: `finished`
   // and `pendingReview` are the same value from Rust, and a panel that split
@@ -217,6 +241,19 @@ export const StatusPanel = memo(function StatusPanel({ groups, cwd, stats, onMan
     }
     return tally;
   }, [groups, flags]);
+
+  const tallied = TALLIES.filter(({ status }) => counts[status] > 0);
+  // Only once a session has said something. The branch alone is no reason for a
+  // block of dashes: the status bar has it.
+  const facts: [string, string][] =
+    stats.model === null && stats.contextTokens === 0 && stats.costUsd === null
+      ? []
+      : [
+          ["model", stats.model ?? "—"],
+          ["branch", branch ?? "—"],
+          ["context", stats.contextTokens > 0 ? `${compact(stats.contextTokens)} tokens` : "—"],
+          ["spend", stats.costUsd !== null ? `~$${stats.costUsd.toFixed(2)}` : "—"],
+        ];
 
   /** Right-click: every fact on the panel, as something you can paste. */
   const panelMenu = useCallback(
@@ -268,26 +305,29 @@ export const StatusPanel = memo(function StatusPanel({ groups, cwd, stats, onMan
               <span className="name">{account ? accountTitle(account) : "account"}</span> ▾
             </button>
           )}
-          <button
-            className="toggle-button"
-            data-active={usageEnabled}
-            onClick={() => setUsageEnabled((v) => !v)}
-            title="Reads your local Claude OAuth token and calls Anthropic's usage endpoint"
-          >
-            {usageEnabled ? "on" : "off"}
-          </button>
           {usageEnabled && (
-            <button className="toggle-button" onClick={() => void refreshUsage()} title="Refresh">
-              ⟳
+            <button
+              className="toggle-button icon-button"
+              onClick={() => void refreshUsage()}
+              title="Refresh usage"
+              aria-label="Refresh usage"
+            >
+              <RefreshIcon />
             </button>
           )}
         </div>
       </div>
 
       {!usageEnabled && (
-        <div className="empty-note">
-          Off. Turning this on reads your local Claude OAuth token and calls
-          Anthropic&apos;s usage endpoint — the same data as <code>/usage</code>.
+        <div className="usage-off">
+          <span>Your plan&apos;s limits, as /usage shows them.</span>
+          <button
+            className="button"
+            title="Reads your local Claude OAuth token and calls Anthropic's usage endpoint"
+            onClick={() => setUsageEnabled(true)}
+          >
+            Show
+          </button>
         </div>
       )}
       {usageEnabled && usage?.fiveHour && (
@@ -329,43 +369,32 @@ export const StatusPanel = memo(function StatusPanel({ groups, cwd, stats, onMan
       )}
       {usageEnabled && !usage && !usageError && <div className="empty-note">Loading…</div>}
 
-      <div className="tally-row">
-        <span>
-          <span className="status-dot" data-status="active" /> {counts.active} active
-        </span>
-        <span>
-          <span className="status-dot" data-status="awaiting" /> {counts.awaiting} need you
-        </span>
-        <span>
-          <span className="status-dot" data-status="pendingReview" /> {counts.pendingReview} to
-          review
-        </span>
-        <span>
-          <span className="status-dot" data-status="interrupted" /> {counts.interrupted} cut off
-        </span>
-        <span>
-          <span className="status-dot" data-status="finished" /> {counts.finished} done
-        </span>
-      </div>
+      {tallied.length > 0 && (
+        <div className="tally-row">
+          {tallied.map(({ status, label }) => (
+            <span key={status}>
+              <span className="status-dot" data-status={status} /> {counts[status]} {label}
+            </span>
+          ))}
+        </div>
+      )}
 
-      <div className="pane-header">
-        <span>Current session</span>
-        {stats.title && <span className="count">{stats.title}</span>}
-      </div>
-      <div className="fact-grid">
-        <span className="fact-key">model</span>
-        <span className="fact-value">{stats.model ?? "—"}</span>
-        <span className="fact-key">branch</span>
-        <span className="fact-value">{branch ?? "—"}</span>
-        <span className="fact-key">context</span>
-        <span className="fact-value">
-          {stats.contextTokens > 0 ? `${compact(stats.contextTokens)} tokens` : "—"}
-        </span>
-        <span className="fact-key">spend</span>
-        <span className="fact-value">
-          {stats.costUsd !== null ? `~$${stats.costUsd.toFixed(2)}` : "—"}
-        </span>
-      </div>
+      {facts.length > 0 && (
+        <>
+          <div className="pane-header">
+            <span>Current session</span>
+            {stats.title && <span className="count">{stats.title}</span>}
+          </div>
+          <div className="fact-grid">
+            {facts.map(([name, value]) => (
+              <Fragment key={name}>
+                <span className="fact-key">{name}</span>
+                <span className="fact-value">{value}</span>
+              </Fragment>
+            ))}
+          </div>
+        </>
+      )}
     </div>
   );
 });

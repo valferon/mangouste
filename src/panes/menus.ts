@@ -28,6 +28,7 @@ export const ID = {
   newWindow: "file.newWindow",
   newTerminal: "file.newTerminal",
   openRecent: "file.openRecent",
+  commandPalette: "view.commandPalette",
   openRepo: "file.openRepo",
   workspaceRoot: "file.workspaceRoot",
   save: "file.save",
@@ -35,6 +36,7 @@ export const ID = {
   settings: "file.settings",
   exit: "file.exit",
 
+  goToLine: "edit.goToLine",
   formatDocument: "edit.formatDocument",
   copyActivePath: "edit.copyActivePath",
   copySessionId: "edit.copySessionId",
@@ -45,6 +47,8 @@ export const ID = {
   dashboard: "view.dashboard",
   history: "view.history",
   quickPrompts: "view.quickPrompts",
+  wordWrap: "view.wordWrap",
+  blame: "view.blame",
   toggleSidebar: "view.toggleSidebar",
   toggleTerminal: "view.toggleTerminal",
   debugLog: "view.debugLog",
@@ -87,6 +91,8 @@ const entry = (commands: Rows, id: string): MenuEntry => commandEntry(byId(comma
  */
 export function viewEntries(commands: Rows): MenuEntry[] {
   return [
+    entry(commands, ID.commandPalette),
+    "separator",
     entry(commands, ID.explorer),
     entry(commands, ID.findReplace),
     entry(commands, ID.sourceControl),
@@ -97,6 +103,9 @@ export function viewEntries(commands: Rows): MenuEntry[] {
     entry(commands, ID.toggleSidebar),
     entry(commands, ID.toggleTerminal),
     entry(commands, ID.debugLog),
+    "separator",
+    entry(commands, ID.wordWrap),
+    entry(commands, ID.blame),
     "separator",
     entry(commands, ID.splitSession),
     entry(commands, ID.unsplitSessions),
@@ -188,6 +197,7 @@ export function buildBarMenus(commands: Rows): BarMenu[] {
       items: () => [
         "editing",
         "separator",
+        entry(commands, ID.goToLine),
         entry(commands, ID.formatDocument),
         "separator",
         entry(commands, ID.copyActivePath),

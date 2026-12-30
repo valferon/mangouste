@@ -290,6 +290,24 @@ export function ClockIcon(props: IconProps) {
   );
 }
 
+/** Pause: a scheduled prompt kept, but not run. */
+export function PauseIcon(props: IconProps) {
+  return (
+    <Icon {...props}>
+      <path d="M5.6 3.6v8.8M10.4 3.6v8.8" />
+    </Icon>
+  );
+}
+
+/** Resume: the other half of pause, and not "run now", which is the plane. */
+export function ResumeIcon(props: IconProps) {
+  return (
+    <Icon {...props}>
+      <path d="M5 3.2l7.4 4.8L5 12.8z" />
+    </Icon>
+  );
+}
+
 /** Send: a paper plane, for a prompt that goes as soon as it is clicked. */
 export function SendIcon(props: IconProps) {
   return (
@@ -661,6 +679,36 @@ export function OverflowIcon(props: IconProps) {
   return (
     <Icon {...props} strokeWidth={2}>
       <path d="M8 3.6h.01M8 8h.01M8 12.4h.01" />
+    </Icon>
+  );
+}
+
+/** An eye over the page: the file rendered instead of as source. */
+export function PreviewIcon(props: IconProps) {
+  return (
+    <Icon {...props}>
+      <path d="M1.6 8S4 3.9 8 3.9 14.4 8 14.4 8 12 12.1 8 12.1 1.6 8 1.6 8Z" />
+      <circle cx="8" cy="8" r="1.9" />
+    </Icon>
+  );
+}
+
+/** A name beside its lines: who last touched each of them. */
+export function BlameIcon(props: IconProps) {
+  return (
+    <Icon {...props}>
+      <circle cx="4.2" cy="4.6" r="1.9" />
+      <path d="M1.4 12.4c0-2 1.2-3.4 2.8-3.4S7 10.4 7 12.4" />
+      <path d="M9.4 4.4h5M9.4 8h5M9.4 11.6h5" />
+    </Icon>
+  );
+}
+
+/** Lines at their indents: the file reformatted. */
+export function FormatIcon(props: IconProps) {
+  return (
+    <Icon {...props}>
+      <path d="M2.2 3.4h11.6M5.4 6.5h8.4M5.4 9.6h5.6M2.2 12.7h11.6" />
     </Icon>
   );
 }

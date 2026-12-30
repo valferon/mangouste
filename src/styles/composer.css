@@ -1,0 +1,155 @@
+/* ---------- composer ----------
+   One box: the message on top, what the session runs as along the bottom. */
+
+.chat-composer {
+  flex: 0 0 auto;
+  padding: 0 var(--space-4) var(--space-4);
+  background: var(--surface-content);
+}
+
+.composer-box {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--surface-raised);
+  transition: border-color var(--ease);
+}
+
+.composer-box:focus-within {
+  border-color: var(--accent);
+}
+
+.chat-composer textarea {
+  display: block;
+  width: 100%;
+  min-height: 54px;
+  /* The height itself is inline, from composerHeight.ts; this caps it against
+     the window, so a size dragged on a big monitor cannot bury the log. */
+  max-height: 60vh;
+  padding: 10px var(--space-4) var(--space-1);
+  resize: none;
+  border: none;
+  outline: none;
+  background: transparent;
+  color: var(--fg);
+  font-family: var(--font-ui);
+  font-size: var(--text-md);
+  line-height: 1.5;
+}
+
+.composer-bar {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+  padding: var(--space-1) var(--space-2) var(--space-2);
+  color: var(--fg-dim);
+  font-size: var(--text-xs);
+  container: composer-bar / inline-size;
+}
+
+.composer-bar .spacer {
+  flex: 1;
+}
+
+.composer-pick,
+.composer-more {
+  display: inline-flex;
+  flex: 0 1 auto;
+  align-items: center;
+  gap: 3px;
+  min-width: 0;
+  height: var(--control-sm);
+  padding: 0 var(--space-2);
+  overflow: hidden;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: none;
+  color: var(--fg-dim);
+  cursor: pointer;
+  font: inherit;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  transition:
+    background var(--ease),
+    color var(--ease);
+}
+
+.composer-pick:hover,
+.composer-more:hover,
+.composer-pick[data-active="true"],
+.composer-more[data-active="true"] {
+  background: var(--hover-tint);
+  color: var(--fg);
+}
+
+.composer-pick svg {
+  flex: none;
+  width: 10px;
+  height: 10px;
+  opacity: 0.7;
+  transform: rotate(90deg);
+}
+
+/* Picked, and the running process has not got it yet. */
+.composer-pick[data-pending="true"] {
+  color: var(--amber);
+}
+
+/* The one mode that never asks should not look like the ones that do. */
+.composer-pick[data-value="bypassPermissions"] {
+  color: var(--orange);
+}
+
+.composer-more {
+  flex: none;
+  padding: 0 var(--space-1);
+  font-size: 14px;
+}
+
+.composer-status {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: var(--space-2);
+  padding: 0 var(--space-2);
+}
+
+.composer-send {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 5px;
+  height: var(--control-md);
+  margin-left: var(--space-1);
+  padding: 0 var(--space-4) 0 10px;
+  border: none;
+  border-radius: var(--radius-md);
+  background: var(--accent);
+  color: var(--accent-fg);
+  cursor: pointer;
+  font: inherit;
+  font-weight: 600;
+  transition: background var(--ease);
+}
+
+.composer-send:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--accent) 86%, var(--fg-bright));
+}
+
+.composer-send:disabled {
+  background: var(--press-tint);
+  color: var(--fg-dim);
+  cursor: default;
+}
+
+.composer-send[data-stop="true"] {
+  background: var(--danger-tint);
+  color: var(--red);
+}
+
+.composer-stop {
+  width: 9px;
+  height: 9px;
+  border-radius: 2px;
+  background: currentColor;
+}

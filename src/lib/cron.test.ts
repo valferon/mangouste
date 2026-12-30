@@ -116,4 +116,18 @@ describe("formatRun", () => {
   it("says tomorrow", () => {
     expect(formatRun(at(2026, 10, 6, 9, 0), now)).toMatch(/^tomorrow /);
   });
+
+  it("speaks 24h, whatever the locale", () => {
+    expect(formatRun(at(2026, 10, 5, 0, 5), now)).toBe("00:05");
+    expect(formatRun(at(2026, 10, 8, 21, 0), now)).toBe("Thu 21:00");
+    expect(formatRun(at(2026, 10, 20, 9, 0), now)).toBe("20 Oct 09:00");
+  });
+
+  it("keeps late evening on its own day when the clocks change", () => {
+    // Every day of a year, so whichever zone this runs in, its changes are in.
+    for (let offset = 0; offset < 366; offset += 1) {
+      const morning = at(2026, 1, 1 + offset, 0, 1);
+      expect(formatRun(at(2026, 1, 1 + offset, 23, 59), morning)).toBe("23:59");
+    }
+  });
 });

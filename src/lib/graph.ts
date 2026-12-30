@@ -164,3 +164,25 @@ export function layoutList(commits: Commit[]): GraphRow[] {
   return commits.map((commit) => ({ sha: commit.sha, lane: 0, color: 0, edges: [], lanes: 1 }));
 }
 
+
+/**
+ * The next page of the log, under the rows already loaded.
+ *
+ * Pages are cut by offset, and a commit made since the first one pushes every
+ * offset down: the next page then starts with rows already on screen, which
+ * would be drawn twice.
+ */
+export function appendPage(current: Commit[], page: Commit[]): Commit[] {
+  const loaded = new Set(current.map((commit) => commit.sha));
+  return [...current, ...page.filter((commit) => !loaded.has(commit.sha))];
+}
+
+/**
+ * How many commits a read of the log asks for.
+ *
+ * The same history read again keeps the pages "Load more" added, or a commit
+ * landing anywhere would take the row being read off the end of the list.
+ */
+export function reloadLimit(page: number, loaded: number, sameHistory: boolean): number {
+  return sameHistory ? Math.max(page, loaded) : page;
+}

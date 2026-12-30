@@ -341,6 +341,22 @@ const ANSI = {
   },
 };
 
+/**
+ * What VS Code paints a side bar with when the theme does not say.
+ *
+ * Its own registry defaults, not a mix: Light+ and Dark+ both leave
+ * `sideBar.background` out and rely on these. Deriving it instead put Light+'s
+ * side bar on the editor's own white, and a window whose every surface is one
+ * colour has nothing but hairlines to say where a pane ends.
+ */
+const SIDE_BAR = { dark: "#252526", light: "#f3f3f3" };
+
+/** VS Code's own `editorWarning.foreground`, for a theme that names no warning. */
+const WARNING = { dark: "#cca700", light: "#bf8803" };
+
+/** High contrast separates surfaces with borders, and VS Code keeps them flat. */
+const HIGH_CONTRAST = new Set(["hc-black", "hc-light"]);
+
 function build({ id, label, kind, file, base }) {
   const { colors, tokens } = load(locate(file), base ? join(root, base) : undefined);
   const pick = (...keys) => {
@@ -356,7 +372,7 @@ function build({ id, label, kind, file, base }) {
   const toward = kind === "dark" ? "#ffffff" : "#000000";
   const away = kind === "dark" ? "#000000" : "#ffffff";
 
-  const panel = flatten(pick("sideBar.background", "editorGroupHeader.tabsBackground") ?? mix(bg, away, 0.25), bg);
+  const panel = flatten(pick("sideBar.background", "editorGroupHeader.tabsBackground") ?? (HIGH_CONTRAST.has(id) ? bg : SIDE_BAR[kind]), bg);
   const elevated = flatten(pick("editorWidget.background", "dropdown.background", "menu.background") ?? mix(bg, away, 0.3), bg);
   const hover = flatten(pick("list.hoverBackground") ?? mix(bg, toward, 0.08), bg);
   const bright = mix(fg, toward, 0.6);
@@ -414,7 +430,19 @@ function build({ id, label, kind, file, base }) {
 
   const red = semantic("red");
   const green = semantic("green");
-  const amber = semantic("yellow");
+  // Amber says "look at this", so it is the editor's warning colour and not the
+  // terminal's yellow: that one is VS Code's fallback for a theme that names
+  // neither, and #e5e510 is a highlighter pen on every dot in the session list.
+  const amber = readable(
+    flatten(
+      pick("list.warningForeground", "editorWarning.foreground", "terminal.ansiYellow") ??
+        WARNING[kind],
+      bg,
+    ),
+    bg,
+    kind,
+    3.0,
+  );
   const blue = semantic("blue");
   const purple = semantic("magenta");
   const cyan = semantic("cyan");

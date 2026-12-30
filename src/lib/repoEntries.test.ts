@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import type { ProjectGroup, SessionMeta } from "../lib/types";
-import { buildEntries, filterEntries, type QuickOpenEntry, wantsNewWindow } from "./QuickOpen";
+import type { ProjectGroup, SessionMeta } from "./types";
+import { buildEntries, filterEntries, type RepoEntry, wantsNewWindow } from "./repoEntries";
 
 describe("wantsNewWindow", () => {
   const plain = { ctrlKey: false, metaKey: false, shiftKey: false };
@@ -41,7 +41,7 @@ describe("buildEntries", () => {
 });
 
 describe("filterEntries", () => {
-  const entry = (label: string): QuickOpenEntry => ({
+  const entry = (label: string): RepoEntry => ({
     path: `/ws/${label}`,
     label,
     live: 0,

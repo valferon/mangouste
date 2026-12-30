@@ -72,3 +72,89 @@ export async function closeWindow(): Promise<void> {
     /* ignored */
   }
 }
+
+/** sessionStorage flag: this webview has a close listener registered in Rust. */
+const GUARD_UP = "mangouste.closeGuardUp";
+
+/**
+ * Whether the page before a reload left its close listener behind.
+ *
+ * Rust keeps listeners across a reload and the page does not, so it would go on
+ * refusing the close for a handler that is gone. Nothing here can take that one
+ * off, but any live listener can finish the close: a page that finds the flag
+ * keeps the guard up for its whole run, dirty or not.
+ */
+export const CLOSE_GUARD_LEFT_OVER = ((): boolean => {
+  try {
+    return sessionStorage.getItem(GUARD_UP) !== null;
+  } catch {
+    return false;
+  }
+})();
+
+function markGuard(up: boolean): void {
+  try {
+    if (up) sessionStorage.setItem(GUARD_UP, "1");
+    else if (!CLOSE_GUARD_LEFT_OVER) sessionStorage.removeItem(GUARD_UP);
+  } catch {
+    // Costs the recovery after a reload, not the guard.
+  }
+}
+
+/** Takes the close listener off again, while there is one. */
+let releaseClose: (() => Promise<void>) | null = null;
+
+/**
+ * Ask `hold` before this window closes, by any way of closing it. Returns the
+ * function that stops asking.
+ *
+ * Meant to be up only while there is something to ask about. With a listener in place
+ * Tauri refuses the native close and waits for this side to finish it, so a
+ * webview that has hung could not be closed at all. With none, it closes as if
+ * this were not here.
+ *
+ * `hold` answers whether the window is to stay. One that throws has nothing on
+ * screen to answer, and the window closes.
+ */
+export function guardClose(hold: () => boolean): () => void {
+  markGuard(true);
+  const listening = getCurrentWindow().onCloseRequested(async (event) => {
+    // Always, so that every way out goes through `forceCloseWindow`: the
+    // wrapper's own `destroy()` has nothing behind it when it is refused.
+    event.preventDefault();
+    let held = false;
+    try {
+      held = hold();
+    } catch (error) {
+      console.error("close prompt failed", error);
+    }
+    if (!held) await forceCloseWindow();
+  });
+  // A listener that never registered leaves the native close in charge.
+  listening.catch((error: unknown) => console.warn("close guard unavailable", error));
+  const release = async () => {
+    if (releaseClose === release) releaseClose = null;
+    await listening.then((stop) => stop()).catch(() => {});
+    // Unless another guard went up while this one was coming off.
+    if (releaseClose === null) markGuard(false);
+  };
+  releaseClose = release;
+  return () => void release();
+}
+
+/**
+ * Close this window without asking.
+ *
+ * `destroy` skips the close request. If it is refused, the listener comes off
+ * and a plain close goes through natively, so no answer to the prompt can leave
+ * a window that will not close.
+ */
+export async function forceCloseWindow(): Promise<void> {
+  try {
+    await getCurrentWindow().destroy();
+  } catch (error) {
+    console.error("window destroy refused", error);
+    await releaseClose?.();
+    await closeWindow();
+  }
+}

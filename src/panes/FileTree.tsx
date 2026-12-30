@@ -13,8 +13,9 @@ import {
   repointPath,
   type DraftKind,
 } from "../lib/fileOps";
-import { breadcrumbs, parentOf, resolveTyped } from "../lib/explorerPanes";
+import { breadcrumbs, needsHidden, parentOf, resolveTyped } from "../lib/explorerPanes";
 import { fileGlyph } from "../lib/fileIcons";
+import { markLetter, type GitMarks } from "../lib/gitMarks";
 import {
   copyPath,
   createDir,
@@ -38,6 +39,7 @@ import {
 } from "../lib/icons";
 import { useMenu, type MenuEntry } from "../lib/menu";
 import { ancestorsWithin, baseName, parentDir, relativePath } from "../lib/paths";
+import { PATH_MIME } from "../lib/dropTargets";
 import type { DirEntryInfo } from "../lib/types";
 
 interface FileTreeProps {
@@ -47,6 +49,8 @@ interface FileTreeProps {
   repoRoot: string;
   /** Home directory, so the path bar can say `~`. Null until it is known. */
   home: string | null;
+  /** What git says changed, by absolute path. */
+  marks: GitMarks;
   /** Point this pane at another directory. */
   onReroot: (path: string) => void;
   /** Open another tree below this one, on `path` or on this pane's root. */
@@ -68,6 +72,12 @@ interface FileTreeProps {
    * scrolled into view whenever it changes, so the tree always says where you are.
    */
   selectedPath: string | null;
+  /**
+   * A folder to show, from a link clicked in a chat: its parents and itself are
+   * opened, and its row is scrolled to and marked for a moment. The nonce
+   * makes a second click on the same folder count.
+   */
+  revealRequest?: { path: string; nonce: number } | null;
   /**
    * A rename or a move landed. Carries both paths because the tree does not own
    * the tabs: an open buffer over the old path has to follow it or it points at
@@ -101,6 +111,8 @@ interface FileTreeProps {
 const INDENT_BASE = 8;
 const INDENT_STEP = 12;
 const GUIDE_BASE = INDENT_BASE + 6;
+/** How long a folder revealed from a link stays marked. */
+const REVEAL_FLASH_MS = 1600;
 
 /** Children keyed by directory path. A missing key means "not loaded yet". */
 type ChildrenCache = Record<string, DirEntryInfo[]>;
@@ -143,6 +155,7 @@ export const FileTree = memo(function FileTree({
   root,
   repoRoot,
   home,
+  marks,
   onReroot,
   onSplit,
   onClose,
@@ -150,6 +163,7 @@ export const FileTree = memo(function FileTree({
   onOpenFile,
   onSearchIn,
   selectedPath,
+  revealRequest = null,
   onPathRenamed,
   onPathDeleted,
   hasUnsavedEdits,
@@ -391,6 +405,53 @@ export const FileTree = memo(function FileTree({
     pendingReveal.current = null;
   }, [children, expanded, selectedPath]);
 
+  /**
+   * The folder a link asked for, marked until the flash fades.
+   *
+   * The nonce seen at mount is not a request: a tree that remounts must not
+   * jump to whatever was clicked before it existed.
+   */
+  const [flashDir, setFlashDir] = useState<string | null>(null);
+  const seenReveal = useRef(revealRequest?.nonce ?? 0);
+  const pendingDir = useRef<string | null>(null);
+  useEffect(() => {
+    if (!revealRequest || revealRequest.nonce === seenReveal.current) return;
+    const { path } = revealRequest;
+    // Turning dotfiles on clears the cache and the expansions, in an effect
+    // above this one. The request stays unseen until then, and is taken on the
+    // render where they show; opened now, the folders would be closed again.
+    if (!showHidden && needsHidden(root, path)) {
+      setShowHidden(true);
+      return;
+    }
+    seenReveal.current = revealRequest.nonce;
+    if (!isUnder(path, root)) return;
+    reveal(path === root ? [] : [...ancestorsWithin(root, path), path]);
+    // A re-read or a new root also asks for the selected file's row, which can
+    // list later than the folder and scroll the tree away from it.
+    pendingReveal.current = null;
+    pendingDir.current = path;
+    setFlashDir(path);
+  }, [revealRequest, root, reveal, showHidden]);
+  useEffect(() => {
+    if (flashDir === null) return;
+    // A folder with no row (deleted, or the root itself) is given up on here too.
+    const timer = window.setTimeout(() => {
+      pendingDir.current = null;
+      setFlashDir(null);
+    }, REVEAL_FLASH_MS);
+    return () => window.clearTimeout(timer);
+  }, [flashDir]);
+
+  // Same as the selected file's row: wait for the folders above to list.
+  useLayoutEffect(() => {
+    if (!pendingDir.current) return;
+    const row = bodyRef.current?.querySelector('.tree-row[data-revealed="true"]');
+    if (!row) return;
+    row.scrollIntoView({ block: "center" });
+    pendingDir.current = null;
+  }, [children, expanded, flashDir]);
+
   /** Re-read directories after a write, skipping the duplicates and the blanks. */
   const reload = useCallback(
     async (...dirs: (string | null)[]) => {
@@ -463,7 +524,7 @@ export const FileTree = memo(function FileTree({
   const blockedByEdits = useCallback(
     (path: string) => {
       if (!hasUnsavedEdits(path)) return false;
-      setError(`Unsaved changes in ${baseName(path)} — save or close it first`);
+      setError(`Unsaved changes in ${baseName(path)}. Save or close it first`);
       return true;
     },
     [hasUnsavedEdits],
@@ -806,6 +867,7 @@ export const FileTree = memo(function FileTree({
         {(entries ?? []).map((entry) => {
           const isOpen = expanded.has(entry.path);
           const { Icon, tone } = fileGlyph(entry.name, entry.isDir, isOpen);
+          const mark = marks.get(entry.path);
           if (draft?.target === entry.path) return <div key={entry.path}>{renderDraft(depth)}</div>;
           return (
             <div key={entry.path}>
@@ -813,18 +875,23 @@ export const FileTree = memo(function FileTree({
                 className={`row tree-row ${entry.isDir ? "dir" : "file"}`}
                 style={{ paddingLeft: INDENT_BASE + depth * INDENT_STEP }}
                 data-selected={selectedPath === entry.path}
+                data-revealed={flashDir === entry.path}
                 data-ignored={entry.ignored}
+                data-git={mark}
                 data-cut={Boolean(clipboard?.cut) && isUnder(entry.path, clipboard?.path ?? "")}
                 data-drop={Boolean(dragPath) && dropDir === entry.path && entry.isDir}
                 onClick={() => (entry.isDir ? toggle(entry.path) : onOpenFile(entry.path))}
                 onContextMenu={(event) => menu.openContextMenu(event, entryMenu(entry))}
-                title={entry.path}
+                title={mark ? `${entry.path} (${mark})` : entry.path}
                 draggable
                 onDragStart={(event) => {
-                  event.dataTransfer.effectAllowed = "move";
+                  // Copy as well as move: a chat takes a row as a mention and
+                  // leaves the file where it is.
+                  event.dataTransfer.effectAllowed = "copyMove";
                   // Set for the drop handler's sake on platforms that clear the
                   // drag on a re-render; the state is what the app reads.
                   event.dataTransfer.setData("text/plain", entry.path);
+                  event.dataTransfer.setData(PATH_MIME, entry.path);
                   setDragPath(entry.path);
                 }}
                 onDragEnd={() => {
@@ -855,6 +922,11 @@ export const FileTree = memo(function FileTree({
                   <Icon />
                 </span>
                 <span className="label">{entry.name}</span>
+                {mark && (
+                  <span className="tree-mark" aria-label={mark}>
+                    {entry.isDir ? "" : markLetter(mark)}
+                  </span>
+                )}
               </div>
               {entry.isDir && isOpen && (
                 /* One guide per open directory, spanning exactly the rows it owns,

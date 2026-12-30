@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
 
-use notify::event::{EventKind, ModifyKind};
+use notify::event::{EventKind, ModifyKind, RenameMode};
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use tauri::{Emitter, Manager, Window};
 
@@ -66,11 +66,30 @@ fn changes_listing(kind: &EventKind) -> bool {
     }
 }
 
+/// The watched directory at `path` and every one inside it, in the tree's
+/// spelling. Empty when `path` is not watched itself.
+///
+/// A folder renamed away or into place takes its contents along, and the kernel
+/// reports the folder alone: nothing says that `dist/assets` is another folder
+/// now too.
+fn watched_within<'a>(watched: &'a Watched, path: &'a Path) -> impl Iterator<Item = &'a PathBuf> {
+    // Asked first, so a checkout's thousands of file events cost a lookup each
+    // rather than a walk over every watched directory.
+    let inside = watched.contains_key(path).then(|| {
+        watched
+            .iter()
+            .filter(move |(spelling, _)| spelling.starts_with(path))
+            .map(|(_, dir)| dir)
+    });
+    inside.into_iter().flatten()
+}
+
 /// The watched directories whose listing a batch of events may have changed.
 ///
 /// A path's parent lists it, so the parent re-reads. A path that is itself a
-/// watched directory re-reads too: that is how its own removal reaches the
-/// tree, which drops a directory whose listing fails.
+/// watched directory re-reads too, with what is watched inside it: that is how
+/// its own removal reaches the tree, which drops a directory whose listing
+/// fails.
 fn affected_dirs<'a>(
     events: impl IntoIterator<Item = (&'a EventKind, &'a [PathBuf])>,
     watched: &Watched,
@@ -81,9 +100,7 @@ fn affected_dirs<'a>(
             continue;
         }
         for path in paths {
-            if let Some(dir) = watched.get(path) {
-                out.insert(dir.clone());
-            }
+            out.extend(watched_within(watched, path).cloned());
             if let Some(dir) = path.parent().and_then(|parent| watched.get(parent)) {
                 out.insert(dir.clone());
             }
@@ -154,13 +171,33 @@ fn spawn(on_change: impl Fn(Vec<String>) + Send + 'static) -> Result<TreeWatch, 
     Ok(TreeWatch { watcher, dirs })
 }
 
-/// Re-watch watched directories this batch removed or created again.
+/// The paths an event took away, and the ones it put in place.
+///
+/// A rename is both, and which half this is depends on the platform: inotify
+/// says From, To, or Both with the two paths in that order, while FSEvents only
+/// says that a path was part of one.
+fn gone_and_come(event: &Event) -> (&[PathBuf], &[PathBuf]) {
+    let paths = event.paths.as_slice();
+    match event.kind {
+        EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(RenameMode::From)) => {
+            (paths, &[])
+        }
+        EventKind::Create(_) | EventKind::Modify(ModifyKind::Name(RenameMode::To)) => (&[], paths),
+        EventKind::Modify(ModifyKind::Name(RenameMode::Both)) => paths.split_at(paths.len().min(1)),
+        EventKind::Modify(ModifyKind::Name(_)) => (paths, paths),
+        _ => (&[], &[]),
+    }
+}
+
+/// Re-watch watched directories this batch removed, renamed or created again.
 ///
 /// inotify drops a watch with the directory it was on, but `watched` still
 /// lists it, so `sync` took it for held and never asked again: a
 /// `rm -rf dist && mkdir dist`, or a checkout that swaps a folder out, left
 /// that folder silent until it was collapsed and reopened. The tree's own set
 /// of expanded folders has not changed, so nothing would call `sync` anyway.
+/// A rename does the same by another route: the watch is on the inode, so it
+/// leaves with the old folder and the one moved into its place has none.
 ///
 /// Kept in `watched` either way: the remove and the create can land in two
 /// batches, and the create (seen through the parent's watch) is what re-arms a
@@ -169,14 +206,12 @@ fn rearm_removed(batch: &[Event], watched: &Watched, watcher: &mut RecommendedWa
     let mut removed = BTreeSet::new();
     let mut touched = BTreeSet::new();
     for event in batch {
-        let is_remove = matches!(event.kind, EventKind::Remove(_));
-        if !is_remove && !matches!(event.kind, EventKind::Create(_)) {
-            continue;
+        let (gone, come) = gone_and_come(event);
+        for dir in gone.iter().flat_map(|path| watched_within(watched, path)) {
+            removed.insert(dir.clone());
+            touched.insert(dir.clone());
         }
-        for dir in event.paths.iter().filter_map(|path| watched.get(path)) {
-            if is_remove {
-                removed.insert(dir.clone());
-            }
+        for dir in come.iter().flat_map(|path| watched_within(watched, path)) {
             touched.insert(dir.clone());
         }
     }
@@ -266,7 +301,7 @@ pub fn drop_window(app: &tauri::AppHandle, label: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use notify::event::{AccessKind, CreateKind, DataChange, RemoveKind, RenameMode};
+    use notify::event::{AccessKind, CreateKind, DataChange, RemoveKind};
 
     fn set(paths: &[&str]) -> Watched {
         paths
@@ -394,6 +429,85 @@ mod tests {
 
         drop(watch);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Runs `swap` on a watched `dist` holding a watched `assets`, then says
+    /// which folders report a write made after the dust has settled.
+    fn reported_after(name: &str, swap: impl Fn(&Path)) -> BTreeSet<String> {
+        let root = std::env::temp_dir().join(format!("mg-treewatch-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dist = root.join("dist");
+        let assets = dist.join("assets");
+        std::fs::create_dir_all(&assets).unwrap();
+        std::fs::create_dir_all(root.join("dist.new/assets")).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut watch = spawn(move |dirs| {
+            let _ = tx.send(dirs);
+        })
+        .unwrap();
+        watch.sync(
+            [root.clone(), dist.clone(), assets.clone()]
+                .into_iter()
+                .collect(),
+        );
+
+        swap(&root);
+        wait_for(&rx, &[&root]);
+        // Let the batch that re-arms the watch finish before writing.
+        std::thread::sleep(Duration::from_millis(600));
+        while rx.try_recv().is_ok() {}
+
+        std::fs::write(dist.join("a.txt"), "x").unwrap();
+        std::fs::write(assets.join("b.txt"), "x").unwrap();
+        let seen = wait_for(&rx, &[&dist, &assets]);
+
+        drop(watch);
+        let _ = std::fs::remove_dir_all(&root);
+        seen.into_iter()
+            .filter_map(|dir| {
+                Path::new(&dir)
+                    .strip_prefix(&root)
+                    .ok()
+                    .map(|rel| rel.to_string_lossy().into_owned())
+            })
+            .collect()
+    }
+
+    /// inotify watches the inode, so the watch leaves with the old folder.
+    #[test]
+    fn a_watched_dir_swapped_by_rename_keeps_reporting() {
+        let seen = reported_after("swap", |root| {
+            std::fs::rename(root.join("dist"), root.join("dist.old")).unwrap();
+            std::fs::rename(root.join("dist.new"), root.join("dist")).unwrap();
+        });
+        assert!(seen.contains("dist"), "{seen:?}");
+        // The rename says nothing about what is inside, and that moved too.
+        assert!(seen.contains("dist/assets"), "{seen:?}");
+    }
+
+    #[test]
+    fn a_watched_dir_moved_back_after_a_pause_keeps_reporting() {
+        let seen = reported_after("pause", |root| {
+            std::fs::remove_dir_all(root.join("dist")).unwrap();
+            // Past the batch: the removal is handled with nothing in place yet.
+            std::thread::sleep(Duration::from_millis(800));
+            std::fs::rename(root.join("dist.new"), root.join("dist")).unwrap();
+        });
+        assert!(seen.contains("dist"), "{seen:?}");
+        assert!(seen.contains("dist/assets"), "{seen:?}");
+    }
+
+    /// A folder swapped for another re-lists what the tree holds inside it.
+    #[test]
+    fn a_renamed_watched_dir_re_reads_the_watched_dirs_inside_it() {
+        let events = [(
+            EventKind::Modify(ModifyKind::Name(RenameMode::To)),
+            vec!["/r/dist".into()],
+        )];
+        assert_eq!(
+            run(&events, &["/r", "/r/dist", "/r/dist/assets", "/r/dist2"]),
+            ["/r", "/r/dist", "/r/dist/assets"]
+        );
     }
 
     #[test]

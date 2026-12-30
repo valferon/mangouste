@@ -375,6 +375,33 @@ export function successorTab(
 }
 
 /**
+ * The tab in front once `repo` is the repo being shown, or "" when it has none.
+ *
+ * What is in front stays there if the strip for `repo` shows it: a file tab
+ * restored at launch, the session just opened, the dashboard. Otherwise it is
+ * whichever of the repo's tabs was in front last, by `mru` (newest first), and
+ * the leftmost chat when none has been this run. Picking the leftmost every
+ * time started a `claude` for a chat nobody had asked for.
+ *
+ * The dashboard only ever stays. It belongs to no repo, so having looked at it
+ * earlier says nothing about where you were in this one.
+ */
+export function pickFrontTab(
+  tabs: readonly Tab[],
+  active: string,
+  mru: readonly string[],
+  repo: string,
+): string {
+  if (tabs.some((tab) => tab.id === active && tabInRepo(tab, repo))) return active;
+  const mine = tabs.filter((tab) => tabRepo(tab) === repo);
+  return (
+    mru.find((id) => mine.some((tab) => tab.id === id)) ??
+    mine.find((tab) => tab.kind === "chat")?.id ??
+    ""
+  );
+}
+
+/**
  * `tabs` in the order to close them when several go at once: the one in front
  * last.
  *

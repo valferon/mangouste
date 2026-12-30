@@ -133,6 +133,26 @@ export function scopeOptions(
 }
 
 /**
+ * Identity of one file's patch: the same key is the same bytes.
+ *
+ * The counts alone do not say so. A second `sed` over one line, a formatter or
+ * an edit let through after a permission prompt can leave them where they were
+ * with nothing in the transcript to date the change, so the file's own mtime and
+ * size are part of it.
+ */
+export function patchKey(base: string, file: ChangedFile): string {
+  return [
+    base,
+    file.path,
+    file.additions,
+    file.deletions,
+    file.lastTouchMs,
+    file.mtimeMs,
+    file.size,
+  ].join("|");
+}
+
+/**
  * Whether two scans differ in anything the pane draws.
  *
  * The pane polls, and a poll that changed nothing must not re-render a list the
@@ -151,7 +171,9 @@ export function sameChanges(a: SessionChanges | null, b: SessionChanges | null):
       file.additions === other.additions &&
       file.deletions === other.deletions &&
       file.untracked === other.untracked &&
-      file.lastTouchMs === other.lastTouchMs
+      file.lastTouchMs === other.lastTouchMs &&
+      file.mtimeMs === other.mtimeMs &&
+      file.size === other.size
     );
   });
 }

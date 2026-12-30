@@ -27,8 +27,12 @@
 //! knows the file changed and not who changed it. The rail's own collision
 //! signal is the answer to that, not a heuristic here that would have to guess.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
+use std::time::UNIX_EPOCH;
 
+use parking_lot::Mutex;
 use serde::Serialize;
 use tauri::State;
 
@@ -60,7 +64,79 @@ pub struct ChangedFile {
     pub last_touch_ms: u64,
     /// Times the session called a write tool on it. Zero for the same reason.
     pub touches: u64,
+    /// The file on disk right now, zero for both when it was deleted. The counts
+    /// alone cannot tell two versions apart: a `sed` over a changed line leaves
+    /// `+1 -1` at `+1 -1`, and no write tool dates it.
+    pub mtime_ms: u64,
+    pub size: u64,
 }
+
+/// What tells two versions of a file apart without reading either.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Stamp {
+    mtime_ms: u64,
+    size: u64,
+}
+
+/// The stamp of the path itself: a symlink's own, since where it points is what
+/// git diffs. Zero when there is nothing there.
+fn stamp(path: &Path) -> Stamp {
+    let Ok(metadata) = std::fs::symlink_metadata(path) else {
+        return Stamp::default();
+    };
+    let mtime_ms = metadata
+        .modified()
+        .ok()
+        .and_then(|at| at.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |at| at.as_millis() as u64);
+    Stamp {
+        mtime_ms,
+        size: metadata.len(),
+    }
+}
+
+/// Lines added and removed, as numstat gives them.
+type Counts = (Option<u32>, Option<u32>);
+
+/// Untracked files whose counts are remembered. Far past what one pane lists,
+/// and small enough that forgetting all of them at once is no loss.
+const MAX_COUNTED: usize = 4096;
+
+/// Line counts of untracked files, good for as long as the file's stamp holds.
+///
+/// Git counts one untracked file per process, and the pane refreshes every few
+/// seconds and on every transcript append: thirty new files were thirty
+/// processes each time. Counting newlines here instead would disagree with git
+/// about binary files, `-diff` attributes and symlinks, so git still does the
+/// counting, once per version of a file.
+#[derive(Default)]
+struct CountCache {
+    entries: Mutex<HashMap<PathBuf, (Stamp, Counts)>>,
+}
+
+impl CountCache {
+    /// The counts of `path` at `stamp`, asking `count` only when they are not
+    /// known. A `count` that fails is not remembered. The stamp has to be taken
+    /// before the count: a write between the two is then counted again.
+    fn counts(&self, path: &Path, stamp: Stamp, count: impl FnOnce() -> Option<Counts>) -> Counts {
+        let known = self.entries.lock().get(path).copied();
+        if let Some((_, counts)) = known.filter(|(seen, _)| *seen == stamp) {
+            return counts;
+        }
+        // Not under the lock: another pane's refresh need not wait for this git.
+        let Some(counts) = count() else {
+            return (None, None);
+        };
+        let mut entries = self.entries.lock();
+        if entries.len() >= MAX_COUNTED {
+            entries.clear();
+        }
+        entries.insert(path.to_path_buf(), (stamp, counts));
+        counts
+    }
+}
+
+static UNTRACKED_COUNTS: LazyLock<CountCache> = LazyLock::new(CountCache::default);
 
 /// Everything the changes pane shows for one session.
 #[derive(Debug, Clone, Serialize)]
@@ -204,8 +280,9 @@ fn untracked_among(cwd: &str, paths: &[String]) -> Result<Vec<String>, String> {
 /// Lines in an untracked file, counted as additions.
 ///
 /// `--no-index` against `/dev/null` is what `git_diff_file` already uses to show
-/// a new file's patch; numstat of the same comparison is its line count.
-fn untracked_numstat(cwd: &str, path: &str) -> (Option<u32>, Option<u32>) {
+/// a new file's patch; numstat of the same comparison is its line count. None
+/// when git gave no answer, which is not the same as a binary file's.
+fn untracked_numstat(cwd: &str, path: &str) -> Option<Counts> {
     let out = crate::git::git_diff_out(
         cwd,
         &["diff", "--numstat", "--no-index", "--", "/dev/null", path],
@@ -213,7 +290,6 @@ fn untracked_numstat(cwd: &str, path: &str) -> (Option<u32>, Option<u32>) {
     out.ok()
         .and_then(|text| text.lines().next().and_then(parse_numstat))
         .map(|(adds, dels, _)| (adds, dels))
-        .unwrap_or((None, None))
 }
 
 /// The git half, with the transcript's write-set already folded.
@@ -289,6 +365,7 @@ fn collect_changes(root: &str, writes: &SessionWrites) -> Result<SessionChanges,
         .filter_map(parse_numstat)
         .map(|(additions, deletions, path)| {
             let (last_touch_ms, touches) = touch(&path);
+            let Stamp { mtime_ms, size } = stamp(&root_path.join(&path));
             ChangedFile {
                 path,
                 additions,
@@ -296,12 +373,17 @@ fn collect_changes(root: &str, writes: &SessionWrites) -> Result<SessionChanges,
                 untracked: false,
                 last_touch_ms,
                 touches,
+                mtime_ms,
+                size,
             }
         })
         .collect();
 
     for path in untracked_among(root, &paths)? {
-        let (additions, deletions) = untracked_numstat(root, &path);
+        let full = root_path.join(&path);
+        let seen = stamp(&full);
+        let (additions, deletions) =
+            UNTRACKED_COUNTS.counts(&full, seen, || untracked_numstat(root, &path));
         let (last_touch_ms, touches) = touch(&path);
         files.push(ChangedFile {
             path,
@@ -310,6 +392,8 @@ fn collect_changes(root: &str, writes: &SessionWrites) -> Result<SessionChanges,
             untracked: true,
             last_touch_ms,
             touches,
+            mtime_ms: seen.mtime_ms,
+            size: seen.size,
         });
     }
 
@@ -519,6 +603,88 @@ mod tests {
         // said nothing at all about the one file where every line is new.
         assert!(new_file.untracked);
         assert_eq!(new_file.additions, Some(1));
+    }
+
+    /// `sed`, a formatter or a hand edit can leave both counts where they were,
+    /// and the pane still has to see that the patch it holds is an old one.
+    #[test]
+    fn a_rewrite_with_equal_counts_changes_the_stamp() {
+        let dir = repo("same-counts");
+        write(&dir, "a.ts", "one\n");
+        write(&dir, "gone.ts", "one\n");
+        run(&dir, &["add", "."]);
+        run(&dir, &["commit", "--quiet", "-m", "base"]);
+        std::fs::remove_file(dir.join("gone.ts")).expect("remove");
+
+        let root = dir.to_string_lossy().into_owned();
+        let scan = || {
+            let writes = wrote(&dir, &["a.ts", "gone.ts"], None);
+            let changes = collect_changes(&root, &writes).expect("scan");
+            let find = |path: &str| changes.files.iter().find(|f| f.path == path).cloned();
+            (
+                find("a.ts").expect("edited"),
+                find("gone.ts").expect("gone"),
+            )
+        };
+        write(&dir, "a.ts", "two\n");
+        let (before, gone) = scan();
+        // Past the tick the filesystem dates a write by.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        write(&dir, "a.ts", "six\n");
+        let (after, _) = scan();
+
+        assert_eq!(
+            (before.additions, before.deletions),
+            (after.additions, after.deletions)
+        );
+        assert_eq!(before.size, 4);
+        assert_ne!((before.mtime_ms, before.size), (after.mtime_ms, after.size));
+        assert_eq!((gone.mtime_ms, gone.size), (0, 0), "nothing there to date");
+    }
+
+    /// One `git` per untracked file per refresh is what the cache is there to
+    /// avoid, so only a file that moved is asked about again.
+    #[test]
+    fn an_unchanged_untracked_file_is_counted_once() {
+        let cache = CountCache::default();
+        let path = PathBuf::from("/r/new.ts");
+        let asked = std::cell::Cell::new(0);
+        let count = |mtime_ms, size, answer: Option<Counts>| {
+            cache.counts(&path, Stamp { mtime_ms, size }, || {
+                asked.set(asked.get() + 1);
+                answer
+            })
+        };
+        let three = (Some(3), Some(0));
+        assert_eq!(count(10, 6, Some(three)), three);
+        assert_eq!(count(10, 6, None), three);
+        assert_eq!(asked.get(), 1, "the second refresh asked nobody");
+
+        let four = (Some(4), Some(0));
+        assert_eq!(count(11, 6, Some(four)), four, "same size, newer write");
+        assert_eq!(count(11, 8, Some(three)), three, "same tick, other size");
+        assert_eq!(asked.get(), 3);
+
+        // A git that failed has not answered, so it is asked again.
+        assert_eq!(count(12, 1, None), (None, None));
+        assert_eq!(count(12, 1, Some(four)), four);
+    }
+
+    #[test]
+    fn a_rewritten_untracked_file_is_counted_again() {
+        let dir = repo("recount");
+        write(&dir, "a.ts", "one\n");
+        run(&dir, &["add", "."]);
+        run(&dir, &["commit", "--quiet", "-m", "base"]);
+        let root = dir.to_string_lossy().into_owned();
+        let added = || {
+            let changes = collect_changes(&root, &wrote(&dir, &["new.ts"], None)).expect("scan");
+            changes.files[0].additions
+        };
+        write(&dir, "new.ts", "one\n");
+        assert_eq!((added(), added()), (Some(1), Some(1)));
+        write(&dir, "new.ts", "one\ntwo\n");
+        assert_eq!(added(), Some(2));
     }
 
     /// Without `-z`, git quotes this name, and the quoted form matched no write.

@@ -3,6 +3,7 @@ import { useSyncExternalStore } from "react";
 import { copyText } from "../lib/editing";
 import {
   currentEditorFacts,
+  describeCaret,
   describeIndent,
   editorFactsVersion,
   subscribeEditorFacts,
@@ -28,7 +29,7 @@ export function EditorFacts() {
   const facts = currentEditorFacts();
   if (!facts) return null;
 
-  const caret = `Ln ${facts.line}, Col ${facts.column}`;
+  const caret = describeCaret(facts);
   return (
     <span
       className="status-facts"
